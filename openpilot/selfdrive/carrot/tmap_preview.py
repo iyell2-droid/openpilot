@@ -27,7 +27,8 @@ TMAP_PREVIEW_MAX_AGE = 1.5
 MAP_KEY = ('render', 'map_main')
 RAW_HEADER = struct.Struct('<HHI')
 MAX_DIMENSION = 1920
-WRITE_INTERVAL = 0.2  # at most 5 Hz to /dev/shm
+WRITE_INTERVAL = 0.33  # about 3 Hz to /dev/shm
+PREVIEW_MAX_WIDTH = 720  # downscale 960x540 -> 720x405 (~56% of the pixels) for the panel
 PARAM_INTERVAL = 1.0
 GUIDANCE_STALE_S = 3.0  # carrotNavi is published at 2 Hz; older status counts as "not guiding"
 H264_FLAG_KEYFRAME = 1
@@ -70,6 +71,13 @@ def _field(data: Any, name: str, default: Any) -> Any:
     return getattr(data, name)
   except Exception:
     return default
+
+
+def _preview_size(width: int, height: int) -> tuple[int, int]:
+  if width <= PREVIEW_MAX_WIDTH or width <= 0:
+    return width, height
+  scaled = max(2, int(round(height * PREVIEW_MAX_WIDTH / width)) // 2 * 2)
+  return PREVIEW_MAX_WIDTH, scaled
 
 
 class TmapPreview:
@@ -153,7 +161,9 @@ class TmapPreview:
     if not frames or now < self._next_write:
       return False
     frame = frames[-1]
-    rgb = frame.to_ndarray(format='rgb24')
+    width, height = _preview_size(frame.width, frame.height)
+    # One swscale pass does both the downscale and the YUV -> RGB conversion.
+    rgb = frame.reformat(width=width, height=height, format='rgb24').to_ndarray()
     return self._write(rgb.shape[1], rgb.shape[0], rgb.tobytes(), now)
 
   def _write_still(self, payload: bytes, now: float) -> bool:
@@ -163,6 +173,9 @@ class TmapPreview:
     from PIL import Image
     try:
       image = Image.open(BytesIO(payload)).convert('RGB')
+      size = _preview_size(image.width, image.height)
+      if size != image.size:
+        image = image.resize(size, Image.BILINEAR)
     except Exception:
       self.errors += 1
       return False
@@ -186,13 +199,20 @@ def main() -> None:
   import openpilot.cereal.messaging as messaging
   from openpilot.common.params import Params
 
-  # Auxiliary display work: little cores only, lowest priority (same policy as mapsd).
+  # Auxiliary display work: little cores only, and SCHED_IDLE so it only runs on
+  # CPU time nothing else wants (car/CAN/control processes always go first).
   if hasattr(os, 'sched_setaffinity'):
-    os.sched_setscheduler(0, os.SCHED_OTHER, os.sched_param(0))
     allowed = os.sched_getaffinity(0) & {0, 1, 2, 3}
     if allowed:
       os.sched_setaffinity(0, allowed)
-    os.nice(15)
+    try:
+      os.sched_setscheduler(0, os.SCHED_IDLE, os.sched_param(0))
+    except (AttributeError, OSError):
+      os.sched_setscheduler(0, os.SCHED_OTHER, os.sched_param(0))
+    try:
+      os.nice(19)
+    except OSError:
+      pass
 
   params = Params()
   sock = None
