@@ -1043,15 +1043,13 @@ class HudRenderer(Widget):
     import math
     korean = str(multilang.language).startswith("ko")
     speed_limit_info = self._get_speed_limit_info()
-    x_spd_limit, x_sign_type, _ = speed_limit_info
     R = self.GAUGE_R
     cx = rect.x + 40 + R + 25
     cy = rect.y + rect.height - 15 - (R + 25)
     center = rl.Vector2(cx, cy)
 
-    cam_detected = x_spd_limit > 0 and x_sign_type not in (22, 4)
-    bg = COLORS.RED_180 if (cam_detected and self._blink_timer > 8) else rl.Color(8, 10, 14, 165)
-    rl.draw_circle_v(center, R + 25, bg)
+    # Enforcement cameras are shown by the blinking CAM limit sign only (no full red flash).
+    rl.draw_circle_v(center, R + 25, rl.Color(8, 10, 14, 165))
 
     if self._show_device_state > 0:  # CPU/MEM/DISK·VOLT above the gauge
       top = cy - R - 25
@@ -1114,15 +1112,13 @@ class HudRenderer(Widget):
   def _draw_card_panel(self, rect: rl.Rectangle) -> None:
     korean = str(multilang.language).startswith("ko")
     speed_limit_info = self._get_speed_limit_info()
-    x_spd_limit, x_sign_type, _ = speed_limit_info
 
     x0 = rect.x + 20
     y0 = rect.y + rect.height - 15 - self.CARD_H
     x1 = x0 + self.CARD_W
 
-    cam_detected = x_spd_limit > 0 and x_sign_type not in (22, 4)
-    bg = COLORS.RED_180 if (cam_detected and self._blink_timer > 8) else self.CARD_BG
-    self._draw_round_box(x0, y0, self.CARD_W, self.CARD_H, bg, roundness=0.12, segments=12, line_thickness=0)
+    # Enforcement cameras are shown by the blinking CAM limit sign only (no full red flash).
+    self._draw_round_box(x0, y0, self.CARD_W, self.CARD_H, self.CARD_BG, roundness=0.12, segments=12, line_thickness=0)
 
     # device state (CPU/MEM/DISK·VOLT) above the card, only when ShowDeviceState is on
     if self._show_device_state > 0:
