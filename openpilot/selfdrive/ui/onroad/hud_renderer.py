@@ -1087,29 +1087,29 @@ class HudRenderer(Widget):
     self._draw_carrot_traffic_light(int(cx - R - 10), int(cy - R + 15 - 270))
 
     # side card: gap, mode, gear, APN
-    sx, sy, sw, sh = cx + R + 40, cy - 55, 215, 230
+    sx, sy, sw, sh = cx + R + 40, cy - 95, 255, 270
     self._draw_round_box(sx, sy, sw, sh, rl.Color(8, 10, 14, 165), roundness=0.18, segments=10, line_thickness=0)
-    lx, vx = sx + 22, sx + 92
+    lx, vx = sx + 22, sx + 108
     gap = self._get_cruise_gap()
-    self._card_text("차간" if korean else "GAP", lx, sy + 32, 24, self.CARD_GREY)
-    self._card_text(str(gap), sx + sw - 22, sy + 32, 26, rl.WHITE, align="right_center")
-    self._draw_card_gap_bars(lx, sy + 82, gap, w=16, step=24, h=30)
+    self._card_text("차간" if korean else "GAP", lx, sy + 36, 30, self.CARD_GREY)
+    self._card_text(str(gap), sx + sw - 22, sy + 36, 34, rl.WHITE, align="right_center")
+    self._draw_card_gap_bars(lx, sy + 100, gap, w=18, step=26, h=34)
     if self._gps_has_fix():
-      self._card_text("GPS", lx + 100, sy + 68, 22, rl.GREEN)
+      self._card_text("GPS", lx + 116, sy + 82, 26, rl.GREEN)
     mode_text, mode_color = self._get_driving_mode_text_and_color()
     if self._debug_speed_panel:
       mode_text, mode_color = "safe", COLORS.ORANGE_230
-    self._card_text("모드" if korean else "MODE", lx, sy + 118, 24, self.CARD_GREY)
-    self._card_text(mode_text or "--", vx, sy + 118, 28, rl.Color(mode_color.r, mode_color.g, mode_color.b, 255) if mode_text else rl.WHITE)
-    self._card_text("기어" if korean else "GEAR", lx, sy + 160, 24, self.CARD_GREY)
-    self._card_text(self._get_gear_text() or "--", vx, sy + 160, 28, rl.WHITE)
+    self._card_text("모드" if korean else "MODE", lx, sy + 140, 30, self.CARD_GREY)
+    self._card_text(mode_text or "--", vx, sy + 140, 34, rl.Color(mode_color.r, mode_color.g, mode_color.b, 255) if mode_text else rl.WHITE)
+    self._card_text("기어" if korean else "GEAR", lx, sy + 188, 30, self.CARD_GREY)
+    self._card_text(self._get_gear_text() or "--", vx, sy + 188, 34, rl.WHITE)
     active_carrot = self._get_active_carrot()
     if active_carrot >= 2:
-      self._card_text("APN", lx, sy + 202, 26, rl.Color(120, 255, 160, 255))
+      self._card_text("APN", lx, sy + 236, 32, rl.Color(120, 255, 160, 255))
     elif active_carrot >= 1:
-      self._card_text("APM", lx, sy + 202, 26, rl.Color(120, 180, 255, 255))
+      self._card_text("APM", lx, sy + 236, 32, rl.Color(120, 180, 255, 255))
     if self._get_nav_path_vertex_count() > 1:
-      self._card_text("ROUTE", vx, sy + 202, 22, rl.WHITE)
+      self._card_text("ROUTE", vx, sy + 236, 28, rl.WHITE)
 
   def _draw_card_panel(self, rect: rl.Rectangle) -> None:
     korean = str(multilang.language).startswith("ko")
