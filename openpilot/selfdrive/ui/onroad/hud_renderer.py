@@ -975,11 +975,13 @@ class HudRenderer(Widget):
     if disp_speed <= 0:
       return
     fill, ring, text_color = rl.WHITE, self.SIGN_RED, rl.Color(20, 20, 20, 255)
-    if cam:  # enforcement camera: blink red/yellow like the original LIMIT box
-      fill = COLORS.RED_210 if self._blink_timer <= 8 else COLORS.YELLOW_210
-      ring, text_color = rl.WHITE, rl.WHITE
+    over = self.speed > disp_speed + 2
+    if cam:  # enforcement camera: steady sign within the limit, blink red/yellow only when over it
       self._card_text("CAM", cx, cy - r - 20, 24, rl.WHITE, align="center")
-    elif self.speed > disp_speed + 2:  # over the limit
+      if over:
+        fill = COLORS.RED_210 if self._blink_timer <= 8 else COLORS.YELLOW_210
+        ring, text_color = rl.WHITE, rl.WHITE
+    elif over:  # over the limit
       fill, ring, text_color = self.SIGN_RED, rl.WHITE, rl.WHITE
     center = rl.Vector2(cx, cy)
     rl.draw_circle_v(center, r, ring)

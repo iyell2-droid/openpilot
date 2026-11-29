@@ -129,6 +129,9 @@ class CarrotPlanner:
     self.comfort_brake = self.comfortBrake
 
     self.soft_hold_active = 0
+    self.soft_hold_green_start = False
+    self._soft_hold_green_trigger = False  # CarrotMan red -> green while in soft hold
+    self._soft_hold_go_count = 0
     self.events = Events()
     self.myDrivingMode = DrivingMode(self.params.get_int("MyDrivingMode"))
     self.myDrivingMode_last = self.myDrivingMode
@@ -208,6 +211,7 @@ class CarrotPlanner:
     if self.params_count == 10:
       self.myHighModeFactor = 1.2 #float(self.params.get_int("MyHighModeFactor")) / 100.
       self.trafficLightDetectMode = self.params.get_int("TrafficLightDetectMode") # 0: None, 1:Stop, 2:Stop&Go
+      self.soft_hold_green_start = self.params.get_int("SoftHoldGreenStart") > 0
     elif self.params_count == 20:
       self.tFollowGap1 = self.params.get_float("TFollowGap1") / 100.
       self.tFollowGap2 = self.params.get_float("TFollowGap2") / 100.
@@ -410,6 +414,7 @@ class CarrotPlanner:
       if trigger_start:
         if self.soft_hold_active > 0:
           self.add_signal_event(EventName.trafficSignChanged)
+          self._soft_hold_green_trigger = True
         elif self.xState in [XState.e2eStop, XState.e2eStopped]:
           self.xState = XState.e2eCruise
           self.traffic_starting_count = 10.0 / DT_MDL
@@ -673,9 +678,28 @@ class CarrotPlanner:
         self.trafficState = TrafficState.red
     elif self.soft_hold_active > 0:
       self._signal_stop_owned = False
-      self.xState = XState.e2eStopped
-      if trafficState_last in [TrafficState.off, TrafficState.red] and self.trafficState == TrafficState.green:
+      green_now = trafficState_last in [TrafficState.off, TrafficState.red] and self.trafficState == TrafficState.green
+      if green_now:
         self.add_signal_event(EventName.trafficSignChanged)
+      # Opt-in green start from soft hold (SoftHoldGreenStart). Same guards as the normal
+      # stopped -> go path; cruise.py releases the hold when it sees e2eStopped -> e2eCruise.
+      green_go = (green_now or self._soft_hold_green_trigger
+                  or getattr(self.start_decision, 'green_confirmed', False))
+      if (self.soft_hold_green_start and green_go and self.soft_hold_active == 2 and v_ego < 0.3
+          and self.trafficLightDetectMode == 2 and self.myDrivingMode != DrivingMode.High
+          and not self.carrot_stay_stop and self.user_stop_distance < 0 and not suspended
+          and not (carstate.brakePressed or carstate.gasPressed or carstate.leftBlinker or carstate.rightBlinker)):
+        self._soft_hold_go_count = int(1.0 / DT_MDL)
+        self.add_signal_event(EventName.trafficSignGreen)
+      self._soft_hold_green_trigger = False
+      if self._soft_hold_go_count > 0 and not (carstate.brakePressed or carstate.gasPressed):
+        self._soft_hold_go_count -= 1
+        self.xState = XState.e2eCruise
+        self.trafficState = TrafficState.green
+        self.stopping_count = 0
+      else:
+        self._soft_hold_go_count = 0
+        self.xState = XState.e2eStopped
     elif self.xState == XState.e2eStopped:
       if carstate.gasPressed:
         self.xState = XState.e2eCruise #XState.e2ePrepare

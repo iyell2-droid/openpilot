@@ -205,6 +205,8 @@ class VCruiseCarrot:
     self._soft_hold_count = 0
     self._soft_hold_active = 0
     self.soft_hold_on_cancel = self.params.get_bool("SoftHoldOnCancel")
+    self.soft_hold_green_start = self.params.get_int("SoftHoldGreenStart") > 0
+    self._soft_hold_green_armed = False
     self._cruise_ready = False
     self._cruise_cancel_state = False
     self._pause_auto_speed_up = False
@@ -279,6 +281,7 @@ class VCruiseCarrot:
     if self.frame % 10 == 0:
       self.autoCruiseControl = self.params.get_int("AutoCruiseControl") * unit_factor
       self.soft_hold_on_cancel = self.params.get_bool("SoftHoldOnCancel")
+      self.soft_hold_green_start = self.params.get_int("SoftHoldGreenStart") > 0
       self.autoGasTokSpeed = self.params.get_int("AutoGasTokSpeed") * unit_factor
       self.autoGasCancelSpeed = self.params.get_int("AutoGasCancelSpeed") * unit_factor
       self.autoGasSyncSpeed = self.params.get_int("AutoGasSyncSpeed")
@@ -936,7 +939,26 @@ class VCruiseCarrot:
     self._soft_hold_active = 2
     self._cruise_control(1, -1, "Cruise on (soft hold)", allow_cancel_state=self.soft_hold_on_cancel)
 
+  def _soft_hold_green_release(self, CS, CC):
+    # Opt-in (SoftHoldGreenStart). The planner keeps publishing e2eStopped (5) during soft hold
+    # and switches to e2eCruise (2) only after its own green-light checks pass. Release only on
+    # that 5 -> 2 change, so a stale plan from before the hold cannot start the car.
+    if self._soft_hold_active != 2 or not self.soft_hold_green_start:
+      self._soft_hold_green_armed = False
+      return
+    if self.xState == 5:
+      self._soft_hold_green_armed = True
+      return
+    if (self._soft_hold_green_armed and self.xState == 2 and CC.enabled and CS.vEgo < 0.3
+        and not (CS.brakePressed or CS.gasPressed or CS.leftBlinker or CS.rightBlinker)):
+      self._soft_hold_active = 0
+      self._soft_hold_green_armed = False
+      self._lat_enabled = True
+      self._pause_auto_speed_up = False
+      self._add_log("Soft hold released (green)")
+
   def _update_cruise_state(self, CS, CC, v_cruise_kph):
+    self._soft_hold_green_release(CS, CC)
     if not CC.enabled:
       self._paddle_resume_kph = 0
       #self._pause_auto_speed_up = False
