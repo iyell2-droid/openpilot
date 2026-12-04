@@ -1510,8 +1510,81 @@ class HudRenderer(Widget):
         align="center_bottom",
       )
 
+  def _card_fit_text(self, text: str, size: int, max_w: float) -> str:
+    from openpilot.system.ui.lib.application import font_fallback
+    font = font_fallback(self._font_display, text)
+    if measure_text_cached(font, text, size).x <= max_w:
+      return text
+    while len(text) > 1 and measure_text_cached(font, text + "…", size).x > max_w:
+      text = text[:-1]
+    return text + "…"
+
+  def _draw_turn_info_card(self, rect: rl.Rectangle, info: dict) -> None:
+    w, h = 760, 290
+    title = info["tbt_main_text"] or info["road_name"]
+    has_bottom = bool(info["sdi_descr"]) or bool(info["road_name"] and info["road_name"] != title)
+    if info["x_turn_info"] <= 0 and not has_bottom:
+      h = 220  # nothing for the bottom row: shorter card
+    x0 = int(rect.x + rect.width - w - 14)
+    y0 = int(rect.y + rect.height - h - 14)
+    self._draw_round_box(x0, y0, w, h, rl.Color(8, 10, 14, 200), roundness=0.12, segments=12, line_thickness=0)
+
+    # turn tile: icon + distance to the turn, green while ATC is preparing/active
+    cx = x0 + 28
+    x_turn_info = info["x_turn_info"]
+    if x_turn_info > 0:
+      tx, ty, ts = x0 + 20, y0 + 20, 180
+      tile = rl.Color(34, 38, 48, 235)
+      if info["atc_type"]:
+        tile = rl.Color(20, 120, 70, 235) if "prepare" in info["atc_type"] else rl.Color(24, 170, 90, 245)
+      self._draw_round_box(tx, ty, ts, h - 40, tile, roundness=0.16, segments=10, line_thickness=0)
+      self._draw_turn_icon(x_turn_info, tx + ts // 2, ty + 85, 120)
+      dist_text = self._format_turn_distance_text(info["x_dist_to_turn"])
+      if dist_text:
+        self._card_text(dist_text, tx + ts // 2, ty + h - 80, 40, rl.WHITE, align="center")
+      cx = tx + ts + 26
+    right = x0 + w - 28
+
+    # where the next guidance points to (e.g. junction name)
+    if title:
+      self._card_text(self._card_fit_text(title, 44, right - cx), cx, y0 + 52, 44, rl.WHITE)
+
+    # remaining distance (big) and arrival time (right)
+    n_go_pos_dist = info["n_go_pos_dist"]
+    if ui_state.is_metric:
+      num, unit = f"{n_go_pos_dist / 1000.0:.1f}", "km"
+    else:
+      num, unit = f"{n_go_pos_dist / 1000.0 * KM_TO_MILE:.1f}", "mi"
+    from openpilot.system.ui.lib.application import font_fallback
+    num_w = measure_text_cached(font_fallback(self._font_display, num), num, 80).x
+    self._card_text(num, cx, y0 + 140, 80, rl.WHITE)
+    self._card_text(unit, cx + num_w + 10, y0 + 152, 36, self.CARD_GREY)
+
+    remain_sec = info["n_go_pos_time"]
+    eta_tm = time.localtime(time.time() + remain_sec)  # noqa: TID251
+    remain_min = int(round(remain_sec / 60.0))
+    remain_text = f"{remain_min // 60}시간 {remain_min % 60}분" if remain_min >= 60 else f"{remain_min}분"
+    self._card_text("도착", right, y0 + 104, 26, self.CARD_GREY, align="right_center")
+    self._card_text(f"{eta_tm.tm_hour:02d}:{eta_tm.tm_min:02d}", right, y0 + 148, 56, COLORS.CARROT_GREEN,
+                    align="right_center")
+    self._card_text(remain_text, right, y0 + 192, 30, self.CARD_GREY, align="right_center")
+
+    # bottom: enforcement/safety notice as an amber chip, otherwise the current road
+    by = y0 + h - 66
+    if info["sdi_descr"]:
+      self._card_chip(cx, by, self._card_fit_text(info["sdi_descr"], 30, right - cx - 40), 30,
+                      rl.Color(20, 20, 20, 255), rl.Color(255, 180, 40, 240), h=46, padx=18)
+    elif info["road_name"] and info["road_name"] != title:
+      self._card_text(self._card_fit_text(info["road_name"], 32, right - cx), cx, by + 23, 32, self.CARD_GREY)
+
   def _draw_turn_info_hud(self, rect: rl.Rectangle):
     if rect.width < 1200:
+      return
+
+    if self._hud_panel_style in (1, 2):
+      info = self._get_turn_info_hud_data()
+      if info["n_go_pos_dist"] > 0 and info["n_go_pos_time"] > 0:
+        self._draw_turn_info_card(rect, info)
       return
 
     info = self._get_turn_info_hud_data()
