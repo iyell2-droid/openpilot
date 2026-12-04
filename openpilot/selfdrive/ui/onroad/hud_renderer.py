@@ -1539,7 +1539,8 @@ class HudRenderer(Widget):
         # opaque, bright greens so the map behind cannot darken the tile
         tile = rl.Color(30, 175, 95, 255) if "prepare" in info["atc_type"] else rl.Color(45, 205, 115, 255)
       self._draw_round_box(tx, ty, ts, h - 40, tile, roundness=0.16, segments=10, line_thickness=0)
-      self._draw_turn_icon(x_turn_info, tx + ts // 2, ty + 85, 120)
+      # the arrow images have wide transparent margins (glyph ~37% of the texture), so draw them large
+      self._draw_turn_icon(x_turn_info, tx + ts // 2, ty + 88, 300)
       dist_text = self._format_turn_distance_text(info["x_dist_to_turn"])
       if dist_text:
         self._card_text(dist_text, tx + ts // 2, ty + h - 80, 40, rl.WHITE, align="center")
