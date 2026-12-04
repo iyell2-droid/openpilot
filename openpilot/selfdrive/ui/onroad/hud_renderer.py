@@ -1524,7 +1524,7 @@ class HudRenderer(Widget):
     title = info["tbt_main_text"] or info["road_name"]
     has_bottom = bool(info["sdi_descr"]) or bool(info["road_name"] and info["road_name"] != title)
     if info["x_turn_info"] <= 0 and not has_bottom:
-      h = 220  # nothing for the bottom row: shorter card
+      h = 240  # nothing for the bottom row: shorter card
     x0 = int(rect.x + rect.width - w - 14)
     y0 = int(rect.y + rect.height - h - 14)
     self._draw_round_box(x0, y0, w, h, rl.Color(8, 10, 14, 200), roundness=0.12, segments=12, line_thickness=0)
@@ -1564,10 +1564,10 @@ class HudRenderer(Widget):
     eta_tm = time.localtime(time.time() + remain_sec)  # noqa: TID251
     remain_min = int(round(remain_sec / 60.0))
     remain_text = f"{remain_min // 60}시간 {remain_min % 60}분" if remain_min >= 60 else f"{remain_min}분"
-    self._card_text("도착", right, y0 + 104, 26, self.CARD_GREY, align="right_center")
-    self._card_text(f"{eta_tm.tm_hour:02d}:{eta_tm.tm_min:02d}", right, y0 + 148, 56, COLORS.CARROT_GREEN,
+    self._card_text("도착", right, y0 + 88, 30, self.CARD_GREY, align="right_center")
+    self._card_text(f"{eta_tm.tm_hour:02d}:{eta_tm.tm_min:02d}", right, y0 + 140, 76, COLORS.CARROT_GREEN,
                     align="right_center")
-    self._card_text(remain_text, right, y0 + 192, 30, self.CARD_GREY, align="right_center")
+    self._card_text(remain_text, right, y0 + 198, 42, rl.Color(215, 220, 230, 255), align="right_center")
 
     # bottom: enforcement/safety notice as an amber chip, otherwise the current road
     by = y0 + h - 66
