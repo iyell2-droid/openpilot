@@ -4,17 +4,21 @@
 carrot_navi already publishes the app's MAP MAIN H.264 stream on the
 carrotNaviMedia service (Carrot Web and the cluster HUD consume it too).
 This process only runs work while ShowNavMap > 0: it decodes the stream in
-software on the little cores and writes the newest picture to /dev/shm as raw
-RGB24 at native resolution, at a bounded rate. The UI only uploads those bytes
-to a texture (no image decoding in the render thread) and crops them for the
-panel shape. Nothing here feeds driving or the model.
+software on the little cores and writes the newest picture to /dev/shm (RAM) as
+raw YUV 4:2:0 planes at native resolution, at a bounded rate. No colour
+conversion happens on the CPU: the UI uploads the planes as textures and a GPU
+shader turns them into RGB. Nothing here feeds driving or the model.
+
+The app's lane guidance and junction view images (PNG, sent only when they
+change) are written next to the map as raw RGBA for the UI to draw on the map.
 
 The map is only shown while CarrotNavi reports active route guidance
 (carrotNavi.navigationStatus.guidanceActive). Without guidance, or when the app
 is not connected, the preview is removed and decoding pauses.
 
-File format: 8-byte header (uint16 width, uint16 height, 4 reserved bytes,
-little endian) followed by width*height*3 bytes of RGB.
+File format: 8-byte header (uint16 width, uint16 height, uint32 pixel format,
+little endian) followed by the pixels: FMT_RGB (w*h*3), FMT_I420 / FMT_I420_FULL
+(Y w*h, then U and V (w/2)*(h/2) each; limited / full colour range) or FMT_RGBA (w*h*4).
 """
 import os
 import struct
@@ -23,6 +27,9 @@ from pathlib import Path
 from typing import Any
 
 TMAP_PREVIEW_PATH = Path('/dev/shm/carrot_tmap_map.rgb')
+FMT_RGB, FMT_I420, FMT_I420_FULL, FMT_RGBA = 0, 1, 2, 3
+# CarrotNavi images drawn on the map panel: lane guidance and junction view.
+NAV_IMAGE_NAMES = ('lane_bottom', 'crossroad_expanded', 'crossroad_minimized')
 TMAP_PREVIEW_MAX_AGE = 1.5
 MAP_KEY = ('render', 'map_main')
 RAW_HEADER = struct.Struct('<HHI')
@@ -42,19 +49,33 @@ def tmap_preview_fresh(path: Path = TMAP_PREVIEW_PATH, max_age: float = TMAP_PRE
     return False
 
 
-def read_tmap_preview(path: Path = TMAP_PREVIEW_PATH) -> tuple[int, int, bytes] | None:
-  """Returns (width, height, rgb bytes) or None if missing/invalid."""
+def nav_image_path(name: str) -> Path:
+  return Path(f'/dev/shm/carrot_tmap_{name}.rgba')
+
+
+def _frame_size(width: int, height: int, fmt: int) -> int:
+  if fmt == FMT_RGB:
+    return width * height * 3
+  if fmt in (FMT_I420, FMT_I420_FULL):
+    return width * height * 3 // 2 if width % 2 == 0 and height % 2 == 0 else -1
+  if fmt == FMT_RGBA:
+    return width * height * 4
+  return -1
+
+
+def read_tmap_preview(path: Path = TMAP_PREVIEW_PATH) -> tuple[int, int, int, bytes] | None:
+  """Returns (width, height, pixel format, pixel bytes) or None if missing/invalid."""
   try:
     data = path.read_bytes()
   except OSError:
     return None
   if len(data) < RAW_HEADER.size:
     return None
-  width, height, _ = RAW_HEADER.unpack_from(data)
+  width, height, fmt = RAW_HEADER.unpack_from(data)
   pixels = data[RAW_HEADER.size:]
-  if not (0 < width <= MAX_DIMENSION and 0 < height <= MAX_DIMENSION) or len(pixels) != width * height * 3:
+  if not (0 < width <= MAX_DIMENSION and 0 < height <= MAX_DIMENSION) or len(pixels) != _frame_size(width, height, fmt):
     return None
-  return width, height, pixels
+  return width, height, fmt, pixels
 
 
 def clear_tmap_preview(path: Path = TMAP_PREVIEW_PATH) -> None:
@@ -62,6 +83,19 @@ def clear_tmap_preview(path: Path = TMAP_PREVIEW_PATH) -> None:
     path.unlink()
   except OSError:
     pass
+
+
+def clear_nav_images() -> None:
+  for name in NAV_IMAGE_NAMES:
+    clear_tmap_preview(nav_image_path(name))
+
+
+def _write_raw(path: Path, width: int, height: int, fmt: int, pixels: bytes) -> None:
+  temporary = path.with_suffix('.tmp')
+  with open(temporary, 'wb') as f:
+    f.write(RAW_HEADER.pack(width, height, fmt))
+    f.write(pixels)
+  os.replace(temporary, path)
 
 
 def _field(data: Any, name: str, default: Any) -> Any:
@@ -94,6 +128,7 @@ class TmapPreview:
     self._waiting_keyframe = True
     self._next_write = 0.0
     self._guiding = True
+    self._image_payloads: dict[str, bytes] = {}
     self.written = 0
     self.errors = 0
 
@@ -105,6 +140,11 @@ class TmapPreview:
     if not guiding:
       self.reset()  # resume from the next keyframe
       clear_tmap_preview(self._path)
+      self.clear_images()
+
+  def clear_images(self) -> None:
+    self._image_payloads.clear()
+    clear_nav_images()
 
   def reset(self) -> None:
     self._codec = None
@@ -114,7 +154,9 @@ class TmapPreview:
     """Returns True when a new preview image was written."""
     if int(_field(data, 'schemaVersion', 0)) != 1:
       return False
-    if (str(_field(data, 'kind', '')), str(_field(data, 'name', ''))) != MAP_KEY:
+    key = (str(_field(data, 'kind', '')), str(_field(data, 'name', '')))
+    is_nav_image = key[0] == 'image' and key[1] in NAV_IMAGE_NAMES
+    if key != MAP_KEY and not is_nav_image:
       return False
     if not self._guiding:
       return False
@@ -123,7 +165,10 @@ class TmapPreview:
       self._session = session
       self._config = b''
       self.reset()
+      self.clear_images()
     message_type = int(_field(data, 'messageType', 0))
+    if is_nav_image:
+      return self._consume_image(key[1], data, message_type)
     if not bool(_field(data, 'present', False)) or message_type == MSG_CLEAR:
       self.reset()
       clear_tmap_preview(self._path)
@@ -162,9 +207,40 @@ class TmapPreview:
       return False
     frame = frames[-1]
     width, height = _preview_size(frame.width, frame.height)
-    # One swscale pass does both the downscale and the YUV -> RGB conversion.
-    rgb = frame.reformat(width=width, height=height, format='rgb24').to_ndarray()
-    return self._write(rgb.shape[1], rgb.shape[0], rgb.tobytes(), now)
+    width, height = width // 2 * 2, height // 2 * 2
+    fmt_name = frame.format.name
+    full_range = fmt_name == 'yuvj420p' or int(getattr(frame, 'color_range', 0) or 0) == 2
+    if fmt_name in ('yuv420p', 'yuvj420p') and (width, height) == (frame.width, frame.height):
+      planes = frame.to_ndarray()  # (h*3/2, w): Y, U, V packed without row padding; no conversion
+    else:
+      planes = frame.reformat(width=width, height=height, format='yuv420p').to_ndarray()
+    fmt = FMT_I420_FULL if full_range else FMT_I420
+    return self._write(width, height, planes.tobytes(), now, fmt)
+
+  def _consume_image(self, name: str, data: Any, message_type: int) -> bool:
+    path = nav_image_path(name)
+    if not bool(_field(data, 'present', False)) or message_type == MSG_CLEAR:
+      if self._image_payloads.pop(name, None) is not None or path.exists():
+        clear_tmap_preview(path)
+      return False
+    if message_type != MSG_IMAGE:
+      return False
+    payload = bytes(_field(data, 'payload', b'') or b'')
+    if not payload or self._image_payloads.get(name) == payload:
+      return False  # unchanged image (the app re-sends on reconnect)
+    from io import BytesIO
+    from PIL import Image
+    try:
+      image = Image.open(BytesIO(payload)).convert('RGBA')
+    except Exception:
+      self.errors += 1
+      return False
+    if not (0 < image.width <= MAX_DIMENSION and 0 < image.height <= MAX_DIMENSION):
+      self.errors += 1
+      return False
+    _write_raw(path, image.width, image.height, FMT_RGBA, image.tobytes())
+    self._image_payloads[name] = payload
+    return True
 
   def _write_still(self, payload: bytes, now: float) -> bool:
     if now < self._next_write or not payload:
@@ -181,15 +257,11 @@ class TmapPreview:
       return False
     return self._write(image.width, image.height, image.tobytes(), now)
 
-  def _write(self, width: int, height: int, rgb: bytes, now: float) -> bool:
-    if not (0 < width <= MAX_DIMENSION and 0 < height <= MAX_DIMENSION):
+  def _write(self, width: int, height: int, pixels: bytes, now: float, fmt: int = FMT_RGB) -> bool:
+    if not (0 < width <= MAX_DIMENSION and 0 < height <= MAX_DIMENSION) or len(pixels) != _frame_size(width, height, fmt):
       self.errors += 1
       return False
-    temporary = self._path.with_suffix('.tmp')
-    with open(temporary, 'wb') as f:
-      f.write(RAW_HEADER.pack(width, height, 0))
-      f.write(rgb)
-    os.replace(temporary, self._path)
+    _write_raw(self._path, width, height, fmt, pixels)
     self._next_write = now + self._write_interval
     self.written += 1
     return True
@@ -238,6 +310,7 @@ def main() -> None:
         elif not enabled and sock is not None:
           sock = status_sock = preview = None
           clear_tmap_preview()
+          clear_nav_images()
       if sock is None or preview is None:
         time.sleep(PARAM_INTERVAL)
         continue
@@ -262,6 +335,7 @@ def main() -> None:
           preview.reset()
   finally:
     clear_tmap_preview()
+    clear_nav_images()
 
 
 if __name__ == '__main__':
