@@ -42,6 +42,9 @@ FRAME_COLOR = rl.Color(255, 255, 255, 90)
 VERTICAL_ANCHOR = 0.75
 
 LAYER_UNDER_HUD, LAYER_OVER_HUD = 0, 1
+LANE_IMAGE_HEIGHT = 190.0   # lane guidance image height in the camera view
+LANE_IMAGE_TOP = 50.0
+LANE_IMAGE_MARGIN = 40.0
 HUD_TOP_RESERVE = 230       # px at the top of the screen used by the HUD's speed/logo circle
 IMAGE_BG = rl.Color(0, 0, 0, 150)
 
@@ -440,9 +443,17 @@ class NavMapOverlay:
         y = drawn.y + drawn.height + gap
     lane = self._images.get("lane_bottom")
     if lane is not None:
-      w = dest.width * min(0.85, max_ratio)
-      height = min(130.0, dest.height * 0.25, dest.y + dest.height - margin - y)
-      self._draw_image(lane[0], rl.Rectangle(dest.x + (dest.width - w) / 2, y, w, height), 0.0)
+      # Lane guidance goes big over the sky area of the camera view (top, right of the clock,
+      # next to the map) when there is a camera view beside the map; otherwise on the map.
+      cam_w = self._panel.x - content.x
+      if not self._fullscreen and self._panel.width > 0 and cam_w >= 700:
+        w, height = min(760.0, cam_w * 0.55), LANE_IMAGE_HEIGHT
+        box = rl.Rectangle(self._panel.x - LANE_IMAGE_MARGIN - w, content.y + LANE_IMAGE_TOP, w, height)
+        self._draw_image(lane[0], box, 0.0)
+      else:
+        w = dest.width * min(0.85, max_ratio)
+        height = min(130.0, dest.height * 0.25, dest.y + dest.height - margin - y)
+        self._draw_image(lane[0], rl.Rectangle(dest.x + (dest.width - w) / 2, y, w, height), 0.0)
 
   def _unload(self) -> None:
     for attr in ("_texture", "_texture_u", "_texture_v"):
