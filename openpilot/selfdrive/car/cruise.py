@@ -44,6 +44,8 @@ def is_hold_interlock_active(CS) -> bool:
   return CS.brakeHoldActive or CS.parkingBrake
 
 
+AUTO_SPEED_UP_MAX_KPH = 100.0  # upper bound for AutoSpeedUptoRoadSpeedLimit
+
 class VCruiseHelper:
   def __init__(self, CP):
     self.CP = CP
@@ -859,6 +861,9 @@ class VCruiseCarrot:
     road_limit_kph = self.nRoadLimitSpeed * self.autoSpeedUptoRoadSpeedLimit
     if road_limit_kph < 1.0:
       return v_cruise_kph
+    # Following a faster lead never raises the set speed above this (a set speed chosen
+    # by the driver is left alone; only the automatic increase stops here).
+    road_limit_kph = min(road_limit_kph, AUTO_SPEED_UP_MAX_KPH)
 
     if self.autoRoadSpeedLimitOffset > 0:
       self._v_cruise_kph_at_brake = self.nRoadLimitSpeed + self.autoRoadSpeedLimitOffset
