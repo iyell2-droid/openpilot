@@ -670,7 +670,8 @@ class VCruiseCarrot:
         self._soft_hold_active = 0
         self._cruise_ready = False
         self.carrot_cruise_active = False
-        self._pause_auto_speed_up = button_type == ButtonType.setCruise
+        # SET also keeps auto speed-up (following a faster lead up to the road limit) active.
+        self._pause_auto_speed_up = False
         if button_type == ButtonType.setCruise:
           v_cruise_kph = self._current_speed_for_initial_resume()
         elif self._v_cruise_kph_at_brake > 0:
