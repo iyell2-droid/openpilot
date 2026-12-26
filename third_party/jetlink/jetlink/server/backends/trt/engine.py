@@ -79,8 +79,15 @@ class TrtEngine:
     if device is not None:
       cudart.set_device(device)
     self.runtime = trt.Runtime(self.logger)
+    from jetlink import plan_warmup
+    plan_warmup.stop.set()
+    started = time.monotonic()
     with open(plan_path, 'rb') as f:
-      self.engine = self.runtime.deserialize_cuda_engine(f.read())
+      plan = f.read()
+    read = time.monotonic()
+    self.engine = self.runtime.deserialize_cuda_engine(plan)
+    del plan
+    logging.getLogger('jetlink.trt').info('jetlink_boot plan_read=%.3f deserialize=%.3f', read-started, time.monotonic()-read)
     if self.engine is None:
       raise RuntimeError(f"failed to deserialize engine {plan_path}")
     self.context = self.engine.create_execution_context()
@@ -112,6 +119,8 @@ class TrtEngine:
       self.graph_exec = None
       self._state_host_sources = {}
       self.device_state = None
+      self.state_taps = ()
+      self.gpu_inputs = frozenset()
       # 정상 반환 뒤의 소유권과 close 계약은 원형 그대로다.
       cleanup.pop_all()
 
@@ -152,7 +161,7 @@ class TrtEngine:
 
   def _enqueue(self, *, capturing=False) -> None:
     for b in self.inputs.values():
-      if self.device_state is not None and b.name in self.device_state.input_names:
+      if b.name in self.gpu_inputs or (self.device_state is not None and b.name in self.device_state.input_names):
         continue
       # All H2D copies complete in this stream before execution, and D2H
       # overwrites the host outputs only afterwards. Reuse the previous state
@@ -225,6 +234,8 @@ class TrtEngine:
     t0 = time.perf_counter()
     if self.device_state is not None:
       self.device_state.before_run()
+      for source, dest in self.state_taps:
+        cudart.memcpy_d2d_async(dest.device_ptr, source.device_ptr, source.nbytes, self.stream)
     if self.graph_exec is not None:
       cudart.graph_launch(self.graph_exec, self.stream)
     else:
@@ -254,14 +265,19 @@ class TrtEngine:
     if self.device_state is not None:
       self.device_state.close()
       self.device_state = None
+    # A retained wrapper must not hand out views onto freed pinned memory.
+    self._state_host_sources.clear()
+    self.inputs.clear()
+    self.outputs.clear()
     for b in self.bindings.values():
-      try:
-        cudart.free(b.device_ptr)
-        cudart.host_free(b.host_ptr)
-      except Exception:
-        pass
+      _release_resource(cudart.free, b.device_ptr)
+      _release_resource(cudart.host_free, b.host_ptr)
     self.bindings.clear()
-    try:
-      cudart.stream_destroy(self.stream)
-    except Exception:
-      pass
+    if self.stream is not None:
+      _release_resource(cudart.stream_destroy, self.stream)
+      self.stream = None
+    # TensorRT frees the weights with the last reference, and whoever still
+    # holds this object must not keep them while the next engine loads.
+    self.context = None
+    self.engine = None
+    self.runtime = None

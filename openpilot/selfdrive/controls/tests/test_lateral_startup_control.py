@@ -1,5 +1,6 @@
 import ast
 import math
+import time
 from functools import partial
 from numbers import Number
 from pathlib import Path
@@ -15,7 +16,9 @@ from openpilot.selfdrive.car.voice_indicator import set_lane_change_blinkers
 from openpilot.selfdrive.selfdrived.vehicle_faults import inhibit_faulted_controls
 from opendbc.car.vehicle_model import VehicleModel
 from opendbc.car.interfaces import CarInterfaceBase
-from openpilot.selfdrive.controls.lib.drive_helpers import clip_curvature, get_lag_adjusted_curvature
+from openpilot.selfdrive.controls.lib.carrot_cruise import candidate as carrot_cruise_candidate, decel_only
+from openpilot.selfdrive.controls.lib.parallax_steering import ParallaxSteering
+from openpilot.selfdrive.controls.lib.drive_helpers import clip_curvature, get_lag_adjusted_curvature, laneless_curvature_smooth_tau
 from openpilot.selfdrive.controls.lib.latcontrol import MIN_LATERAL_CONTROL_SPEED
 from openpilot.selfdrive.controls.lib.latcontrol_torque import LatControlTorque
 from openpilot.selfdrive.controls.lib.lateral_readiness import LateralStartupGate, lateral_vehicle_parameters
@@ -34,7 +37,10 @@ def control_fixture():
   ns = {'math': math, 'np': np, 'Number': Number, 'car': car, 'DT_CTRL': DT_CTRL, 'CV': CV,
         'MIN_LATERAL_CONTROL_SPEED': MIN_LATERAL_CONTROL_SPEED, 'LaneChangeState': log.LaneChangeState,
         'LaneChangeDirection': log.LaneChangeDirection, 'ACTUATOR_FIELDS': tuple(car.CarControl.Actuators.schema.fields),
+        'time': time, 'carrot_cruise_candidate': carrot_cruise_candidate,
+        'decel_only': decel_only,
         'clip_curvature': clip_curvature, 'get_lag_adjusted_curvature': get_lag_adjusted_curvature,
+        'laneless_curvature_smooth_tau': laneless_curvature_smooth_tau,
         'resolve_vehicle_model_steer_ratio': resolve_vehicle_model_steer_ratio,
         'lateral_vehicle_parameters': lateral_vehicle_parameters,
         'set_lane_change_blinkers': set_lane_change_blinkers,
@@ -65,14 +71,15 @@ def control_fixture():
   params = NS(get_float=lambda k: float(settings.get(k, 0)), get_int=lambda k: int(settings.get(k, 0)),
               get_bool=lambda k: bool(settings.get(k, False)))
   control = NS(CP=cp, CI=ci, sm=sm, params=params, VM=VehicleModel(cp), LaC=LatControlTorque(cp, ci),
-               LoC=NS(reset=lambda: None, update=lambda *args: (0.0, 0.0, 0.0), long_control_state='off'),
+               lead_entry=None,
+               LoC=NS(reset=lambda: None, update=lambda *args, entry_accel=None: (0.0, 0.0, 0.0), long_control_state='off'),
                carrot_controls=NS(lat_suspend_control=lambda cs, active: active), is_vw_meb=False,
-               desired_curvature=0.0, lateral_startup=LateralStartupGate(), lateral_started=False,
+               desired_curvature=0.0, px_steering=ParallaxSteering(), lateral_startup=LateralStartupGate(), lateral_started=False,
                steer_limited_by_safety=False)
   return control, lambda: ns['state_control'](control)
 
 
-@pytest.mark.parametrize('fault', ['pandaCanFault', 'stockSccFault'])
+@pytest.mark.parametrize('fault', ['pandaCanFault', 'stockSccFault', 'stockSccLeadFrozen', 'stockSccLeadUnavailable', 'stockFcaFault'])
 def test_confirmed_vehicle_fault_blocks_always_lateral_in_full_control_loop(fault):
   control, step = control_fixture()
   control.sm['selfdriveState'].enabled = control.sm['selfdriveState'].active = True
@@ -159,3 +166,13 @@ def test_lane_tuning_reads_only_when_used_and_remains_live(active, lane, points,
     for key in ('LatSmoothSec', 'SteerActuatorDelay'):
       assert reads.count(key) == int(active and lane and points)
     assert 'SteerRatioRate' in reads and 'CustomSR' in reads
+
+
+def test_laneless_low_speed_smooth_tau_damps_straight_wobble_only():
+  assert laneless_curvature_smooth_tau(30.0 / 3.6, 0.001, 0.001) == pytest.approx(0.10)
+  assert laneless_curvature_smooth_tau(25.0, 0.001, 0.001) == pytest.approx(0.10)
+  assert laneless_curvature_smooth_tau(3.0, 0.002, 0.001) == pytest.approx(0.26)
+  mid_tau = laneless_curvature_smooth_tau(20.0 / 3.6, 0.002, 0.002)
+  assert 0.15 < mid_tau < 0.22
+  assert laneless_curvature_smooth_tau(3.0, 0.020, 0.005) == pytest.approx(0.10)
+  assert laneless_curvature_smooth_tau(3.0, 0.002, -0.020) == pytest.approx(0.10)

@@ -5,11 +5,28 @@ import pytest
 from opendbc.can import CANParser
 from opendbc.car import structs
 from opendbc.car.hyundai.values import CANFD_CAR, CAR
-from opendbc.car.hyundai.vehicle_gps import MESSAGE, VehicleGPS, register_vehicle_gps
+from opendbc.car.hyundai.vehicle_gps import (
+  CANFD_COORD_SCALE, CANFD_HEADING_SCALE, CANFD_MESSAGE, MESSAGE, VehicleGPS, register_vehicle_gps,
+)
 
 
 def frame(lat=37., lon=127.):
   return int(lat * 1e6).to_bytes(4, 'little') + int(lon * 1e6).to_bytes(4, 'little')
+
+
+def canfd_frame(lat=37.6611, lon=126.8412, heading=222.0, speed=10.0, counter=0):
+  import struct
+  from opendbc.can.dbc import DBC
+  dbc = DBC('hyundai_canfd_generated')
+  sig = dbc.name_to_msg[CANFD_MESSAGE].sigs['CHECKSUM']
+  payload = bytearray(32)
+  payload[2] = counter & 0xFF
+  struct.pack_into('<ii', payload, 16, int(round(lat / CANFD_COORD_SCALE)), int(round(lon / CANFD_COORD_SCALE)))
+  raw_hdg = 0xFFFF if heading is None else int(round((heading % 360.0) / CANFD_HEADING_SCALE)) & 0xFFFF
+  struct.pack_into('<HH', payload, 24, raw_hdg, int(round(speed * 100.0)) & 0xFFFF)
+  crc = sig.calc_checksum(0x206, sig, payload)
+  struct.pack_into('<H', payload, 0, crc)
+  return bytes(payload)
 
 
 def setup():
@@ -111,6 +128,11 @@ def test_dbc_profile_registers_across_platforms_without_car_name_gate(monkeypatc
   config = structs.CarParams(carFingerprint=candidate, flags=int(candidate.config.flags), safetyConfigs=[{}])
   state = carstate.CarState(config)
   parser = state.get_can_parsers(config)[Bus.pt]
+  pe = candidate == CAR.GENESIS_GV80_PE
+  for address in (0x2D2, 0x2D3, 0x4DC):
+    assert (address in parser.addresses) == pe
+  if candidate == CAR.KIA_EV4:
+    assert parser.dbc.addr_to_msg[0x2D3].size == 32
   supported = candidate in CANFD_CAR
   assert (0x374 in parser.addresses) == supported
   if supported:
@@ -141,3 +163,80 @@ def test_same_id_or_name_with_incompatible_dbc_does_not_enable(field, value):
   register_vehicle_gps(cp)
   assert 0x374 not in cp.addresses
   assert VehicleGPS().update(cp, 0.) == {}
+
+
+def test_canfd_206_acquisition_native_heading_at_standstill_and_moving():
+  cp = register_vehicle_gps(CANParser('hyundai_canfd_generated', [], 0))
+  gps = VehicleGPS()
+  assert 0x206 in cp.addresses
+  assert cp.message_states[0x206].ignore_alive
+  # 5 Hz frames at 0 km/h standstill still provide valid native heading after 3 consistent frames.
+  for i in range(3):
+    t = 1.0 + i * 0.2
+    cp.update([[int(t * 1e9), [(0x206, canfd_frame(37.6611, 126.8412, heading=222.0, speed=0.0, counter=i * 2), 0)]]])
+    state = gps.update(cp, 0.0)
+  assert state['valid'] and state['headingValid']
+  assert state['latitude'] == pytest.approx(37.6611, abs=1e-5)
+  assert state['longitude'] == pytest.approx(126.8412, abs=1e-5)
+  assert state['headingDeg'] == pytest.approx(222.0, abs=0.05)
+
+  # Reverse disables headingValid; invalid heading sentinel (0xFFFF) does not produce headingValid.
+  cp.update([[int(1.6 * 1e9), [(0x206, canfd_frame(37.6611, 126.8412, heading=222.0, speed=0.0, counter=6), 0)]]])
+  assert not gps.update(cp, 0.0, reverse=True)['headingValid']
+
+  # Zero coordinates or corrupted CRC are rejected.
+  cp.update([[int(1.8 * 1e9), [(0x206, canfd_frame(0.0, 0.0, heading=0.0, speed=0.0, counter=8), 0)]]])
+  assert not gps.update(cp, 0.0)['valid']
+
+
+def test_high_rate_2d2_2d3_acquisition_priority_and_native_heading():
+  cp = register_vehicle_gps(CANParser('hyundai_canfd_generated', [], 0, dbc_overlay='hyundai_canfd_gv80_pe'))
+  gps = VehicleGPS()
+  assert 0x2D2 in cp.addresses and 0x2D3 in cp.addresses
+  assert cp.message_states[0x2D2].ignore_alive and cp.message_states[0x2D3].ignore_alive
+
+  # Real GV80 PE 10 Hz frames: 0x2D2 (35.396376, 128.834918) + 0x2D3 (77.52 deg, 13.01 m/s).
+  f2d2 = bytes.fromhex('b2b62b1987ae9d5b')
+  f2d3 = bytes.fromhex('2037150500000000')
+  for i in range(3):
+    t = 1.0 + i * 0.1
+    cp.update([[int(t * 1e9), [(0x374, frame(37.0, 127.0), 0), (0x2D2, f2d2, 0), (0x2D3, f2d3, 0)]]])
+    state = gps.update(cp, 0.0)
+  assert state['valid'] and state['headingValid']
+  assert state['latitude'] == pytest.approx(35.396376, abs=1e-4)
+  assert state['longitude'] == pytest.approx(128.834918, abs=1e-4)
+  assert state['headingDeg'] == pytest.approx(77.52, abs=0.1)
+
+  # Invalid 0x2D3 heading sentinel (0xFFFF) disables native heading while keeping position valid.
+  cp.update([[int(1.4 * 1e9), [(0x2D2, f2d2, 0), (0x2D3, bytes.fromhex('ffff150500000000'), 0)]]])
+  state_bad_hdg = gps.update(cp, 10.0)
+  assert state_bad_hdg['valid']
+  assert state_bad_hdg['headingDeg'] == pytest.approx(77.52, abs=0.1)
+
+
+def test_gv80_pe_heading_expires_independently_and_position_falls_back():
+  cp = register_vehicle_gps(CANParser('hyundai_canfd_generated', [], 0, dbc_overlay='hyundai_canfd_gv80_pe'))
+  gps = VehicleGPS()
+  position = bytes.fromhex('b2b62b1987ae9d5b')
+  for i in range(30):
+    frames = [(0x2D2, position, 0), (0x2D3, bytes(8 if i < 3 else 32), 0)]
+    cp.update([1_000_000_000 + i * 100_000_000, frames])
+    fix = gps.update(cp, 1.)
+    if i == 2:
+      assert fix['valid'] and fix['headingValid']
+  assert fix['valid'] and not fix['headingValid']
+  for t in (7, 8, 9):
+    fix = tick(cp, gps, t, frame(37., 127.))
+    assert fix['valid'] == (t == 9)
+  assert fix['latitude'] == pytest.approx(37.)
+  assert not fix['headingValid']
+
+
+def test_dual_position_sources_preserve_existing_legacy_priority():
+  cp = register_vehicle_gps(CANParser('hyundai_canfd_generated', [], 0))
+  gps = VehicleGPS()
+  for t in (1, 2, 3):
+    cp.update([t * 1_000_000_000, [(0x374, frame(), 0), (0x206, canfd_frame(counter=t), 0)]])
+    fix = gps.update(cp, 0.)
+  assert fix['valid'] and gps.active_message == MESSAGE
+  assert fix['latitude'] == pytest.approx(37.)

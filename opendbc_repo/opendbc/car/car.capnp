@@ -293,13 +293,50 @@ struct CarState {
   tbtRightRearBlocked @111 :Bool = true; # OEM right BSD warning or invalid/stale BSD; no corner-distance veto; manual admission unchanged
   laneLineInfoMonoTime @112 :UInt64; # exact OEM lane type/colour CAN observation; zero means unknown, manual indicator only
   teslaTrafficControl @113 :TeslaTrafficControl;
-  stockSccFault @114 :Bool; # original Casper FCA failure, before outgoing fault suppression
+  stockSccFault @114 :Bool; # Casper SCC12 controller fault (older logs used raw FCA11 here)
   cruiseCancelState @115 :Bool; # Carrot cruise CANCEL latch, cleared by SET/RES or +/-.
   # joongyu01: was @113..@117 before carrot-wip took @113 (2026-11-08), @114 (2026-11-09) and @115 (2026-11-10); logs from older merges decode these shifted
   naviTunnel @116 :Bool; # 0x4A3 TunnelExist in a tunnel the stock navigation announced as no-lane-change (0x162 SIGNS 16; TunnelLaneChangeHold)
   naviRoundabout @117 :Bool; # stock cluster 0x162 SIGNS=24 rose in the last 20 s and below 60 km/h (RoundaboutLaneChangeHold): no Kick or auto lane change
   paddleStopActive @118 :Bool; # joongyu01: card still owns a paddle stop (slowing or handed to a light); the + paddle clears it
   naviMotorway @119 :Bool; # joongyu01: fresh stock HDA 0x4A3 LinkClass 1 (motorway); road-class fallback when carrotNavi cannot say
+  vehicleNaviCurveDistance @120 :Float32; # distance to controlling stock-navi 0x094/0x4BA/0x4B7/0x098/0x4B0 curvature spot, m
+  vehicleNaviCurveSpeed @121 :Float32; # 100% reference speed from radius-decoded curvature, kph
+  vehicleNaviCurveCurvature @122 :Float32; # decoded signed curvature (+left / -right), 1/m
+  vehicleNaviCurveRouteActive @123 :Bool; # 0x099/0x4B9/0x4B5 CalculatedRoute == 1
+  vehicleNaviCurveRouteState @124 :UInt8; # 0 MPP, 1 calculated route, 2 recalculating, 3 invalid
+  vehicleNaviCurveTargetSpeed @125 :Float32; # factor-adjusted apex target speed, kph
+  vehicleNaviCurveIsRamp @126 :Bool; # true when controlling spot comes from 0x098/0x4B0 branch ramp profile
+  vehicleNaviCurveRoadAllowed @127 :Bool; # true when fresh 0x364/0x4A3 LinkClass is 1 (freeway) or 2 (IC/JC ramp)
+  vehicleNaviJunctionType @128 :UInt8; # 0 none, 1 diverge/exit fork, 2 merge/on-ramp
+  vehicleNaviJunctionSide @129 :UInt8; # 0 unknown, 1 left, 2 right
+  vehicleNaviJunctionDistance @130 :Float32; # meters to upcoming junction/taper (0 while inside active taper)
+  vehicleNaviJunctionLane @131 :UInt8; # 1-indexed lane number from 0x094/0x4B7 ptype=16 v1>>1 (0 unknown)
+  vehicleNaviFrwInfo @132 :UInt8; # fresh 0x364/0x4A3 Frwinfo (0 none, 1..4 fork within ~500 m)
+  vehicleNaviTurnInfo @133 :Int8; # stock guidance: -1 inactive, 1..8 Carrot xTurnInfo, 9 straight, 10 roundabout guidance
+  vehicleNaviTurnDistance @134 :Float32; # dead-reckoned stock turn distance, m; ADASIS may hold through -35m
+  vehicleNaviTurnNextDistance @135 :Float32; # distance to 2nd upcoming stock-navi 0x2A3 turn point, m
+  vehicleNaviTurnDisplayType @136 :UInt8; # raw 0x2A3 TBT_DISPLAY_TYPE byte 8 (0 when inactive)
+  vehicleNaviControlledAccessRoad @137 :Bool;
+  vehicleNaviCurrentLane @138 :UInt8; # EV4 camera estimate, counted from the left; 0 unknown
+  vehicleNaviLaneCount @139 :UInt8; # estimated number of lanes; 0 unknown
+  vehicleNaviExitPoints @140 :List(VehicleNaviExitPoint); # raw stock-navi exit stubs (branch points) and exit tapers ahead
+  vehicleNaviTurnSource @141 :UInt8; # 0 unavailable/older producer, 1 explicit TBT, 2 ADASIS receiver (including inactive)
+  stockSccNoLeadRecovery @142 :Bool; # legacy Casper no-target recovery, retained for older logs
+  stockSccNoLeadInterruption @143 :Bool; # legacy Casper no-target interruption
+  stockFcaFault @144 :Bool; # original FCA11 status / failure, before TX processing
+  stockFcaFaultConfirmed @145 :Bool; # persistent FCA failure or explicit AEB failure
+  stockSccLeadUnavailable @146 :Bool; # sustained or repeated loss of SCC11 data
+  stockSccLeadFrozen @147 :Bool; # fresh SCC11 frames with implausibly frozen object data
+  stockSccLeadInvalid @148 :Bool; # raw SCC11 interruption; blocks recovery only, never trips a fault alone
+  parallaxAutoState @149 :UInt8; # 0 idle, 1 section, 2 off, 3 crossing, 4 curve, 5 stopped lead, 6 ready. Does not engage cruise.
+
+  struct VehicleNaviExitPoint {
+    source @0 :UInt8; # 1 stub (0x09A/0x4B5 branch point), 2 taper (0x094 ptype 16 lane zone start)
+    side @1 :UInt8; # stubs: 0 unknown, 1 left, 2 right; tapers: 0
+    distance @2 :Float32; # meters from the car (negative once passed)
+    length @3 :Float32; # taper length, m (0 for stubs)
+  }
 
   struct TeslaTrafficControl {
     available @0 :Bool;
@@ -519,6 +556,7 @@ struct CarControl {
     jerk @9: Float32;  # m/s^3
     aTarget @10: Float32;  # m/s^2
     stopObjectActive @11 :Bool; # synthetic signal-stop object included in the generated SCC packet
+    parallaxActive @12 :Bool; # this command already used the Carrot Cruise policy
 
     enum LongControlState @0xe40f3a917d908282{
       off @0;

@@ -1,10 +1,12 @@
 """Validate remote driving graphs before allocating IPC or parsing their outputs."""
+from functools import lru_cache
 import json
 import math
 from pathlib import Path
 import re
 
 from jetlink.spec import ModelSpec
+from jetlink import parallax_wire as px
 from jetlink import output_projection as projection
 from openpilot.common.jetson_model import read_spec
 
@@ -84,6 +86,8 @@ def validate_model_spec(spec):
   action = spec.output_slices.get('action')
   if action is not None and slice_range(spec, action)[1] - slice_range(spec, action)[0] not in (2, 4):
     raise ValueError('Unsupported Jetlink action output')
+  if spec.sha256 == px.MODEL_SHA:
+    px.validate(spec)
   for pinned in (DEFAULT_SPEC, JETSON_SPEC):
     if spec.sha256 == pinned.sha256 and spec.to_dict() != pinned.to_dict():
       raise ValueError('Jetlink model identity or input/output contract mismatch')
@@ -91,16 +95,34 @@ def validate_model_spec(spec):
 
 
 def model_name(spec):
+  from openpilot.selfdrive.modeld.parallax import PARALLAX_SHA
+  if spec.sha256 == PARALLAX_SHA:
+    return 'Springbock NOO v8 / Parallax V4.2.14' if px.V8 else 'Springbock + Parallax V4.2.14'
+  return _catalog_model_name(spec.sha256, getattr(spec, 'checkpoint', None) or '')
+
+
+@lru_cache(maxsize=1)
+def _catalog_model_name(sha256, checkpoint_path):
+  # Both status publishers repeatedly resolve the same immutable model metadata.
   from openpilot.common.big_model_catalog import available, model_spec
   for key, entry in available().items():
-    if spec.sha256 == model_spec(key)['sha256']:
-      checkpoint = re.findall(r'(?:^|/)([0-9a-f]{8})-[0-9a-f-]{27}(?=/|$)', spec.checkpoint or '')
+    if sha256 == model_spec(key)['sha256']:
+      checkpoint = re.findall(r'(?:^|/)([0-9a-f]{8})-[0-9a-f-]{27}(?=/|$)', checkpoint_path)
       suffix = f' ({checkpoint[-1]})' if checkpoint else ''
       return entry['name'] + suffix
-  return 'Cinque v2' if spec.sha256 == DEFAULT_SPEC.sha256 else f'App model {spec.sha256[:12]}'
+  return 'Cinque v2' if sha256 == DEFAULT_SPEC.sha256 else f'App model {sha256[:12]}'
 
 
 def parse_outputs(parser, spec, result):
+  if spec.sha256 == px.MODEL_SHA:
+    if result.shape != (px.REPLY,):
+      raise ValueError('Invalid Jetson Parallax reply size')
+    parsed = parser.parse_outputs({name: result[None, at] for name, at in spec.output_slices.items()
+                                   if name not in ('pad', 'hidden_state')})
+    parsed['_parallax'] = result[px.PREFIX:px.ACTION_END]
+    if result.size > px.ACTION_END:
+      parsed['_parallax_scene'] = result[px.ACTION_END:]
+    return parsed
   # Full outputs take precedence even when another model has the N16 prefix length.
   if result.size != spec.output_nelem and result.size == projection.COUNT:
     # Only the negotiated exact N16 prefix may omit graph-owned features.

@@ -91,7 +91,7 @@ def preparation_text(link, model):
             'transport-selection': '연결 장치 확인 중'}.get(phase, '연결 대기')
   if link.get('state') == 'loading':
     if phase == 'resident-wait':
-      return '모델 준비 대기 · USB 유지'
+      return '시동 끄고 모델 준비 필요'
     if phase == 'waiting':
       message = str((link.get('preparation') or {}).get('message') or '')
       if 'ignition off' in message.lower():
@@ -181,7 +181,7 @@ def badge():
     if label == 'jetSON' and link.get('state') == 'ready' and (not health['fresh'] or health['severity'] == 'unknown'):
       return f'{label} DATA?', 'loading'
   if model.get('active'):
-    return (f'{label} 사용 중' if label == 'jetSON' else label), 'active'
+    return label, 'active'
   progress = preparation_text(link, model)
   if progress:
     return f'{label} {progress}', 'loading'

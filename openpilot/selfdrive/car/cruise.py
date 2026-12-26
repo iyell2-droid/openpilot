@@ -4,11 +4,13 @@ import numpy as np
 
 from openpilot.cereal import car
 from openpilot.common.constants import CV
+from openpilot.selfdrive.carrot.lead_entry import LeadEntryPreview, fresh as entry_fresh, preview_vehicle
 from openpilot.selfdrive.carrot.carrot_man_input import get_carrot_man
 from openpilot.selfdrive.carrot.cruise_gap import cruise_gap_levels, next_gap_personality, supported_gap_levels
 from openpilot.selfdrive.carrot.bluetooth.model import BLUETOOTH_CANCEL, CommandReader, REMOTE_BUTTONS
 from openpilot.selfdrive.carrot.assistant_speed import AssistantSpeed
 from openpilot.selfdrive.car.toyota_pcm_speed import ToyotaPcmSetSpeedSync
+from openpilot.selfdrive.car.parallax_auto import ParallaxAuto
 
 from opendbc.car import structs
 GearShifter = structs.CarState.GearShifter
@@ -162,6 +164,12 @@ from openpilot.common.params import Params
 #EventName = log.OnroadEvent.EventName
 
 class VCruiseCarrot:
+  # Class defaults keep VCruiseCarrot.__new__ test helpers working; update_v_cruise sets them per instance.
+  _road_limit_live = False
+  _speed_up_limit = 0
+  lead_entry = None
+  _preview_accel = None
+
   def __init__(self, CP):
     self.CP = CP
     self.bluetooth_commands = CommandReader('cruise')
@@ -192,9 +200,13 @@ class VCruiseCarrot:
     self._cruise_speed_min, self._cruise_speed_max = 5, 161
     self._cruise_speed_unit = 10
     self._cruise_speed_unit_basic = 1
+    self.lead_entry = LeadEntryPreview() if preview_vehicle(CP) and not CP.pcmCruise else None
     self._cruise_button_mode = 2
+    self._carrot_cruise_mode = 0
+    self.parallax_auto = ParallaxAuto()
     self._cancel_button_mode = 0
     self._lfa_button_mode = 0
+    self.parallax_curves = False
     self.disengage_on_accelerator = self.params.get_bool("DisengageOnAccelerator")
 
     self._gas_pressed_count = 0
@@ -281,7 +293,7 @@ class VCruiseCarrot:
   def update_params(self, is_metric):
     unit_factor = 1.0 if is_metric else CV.MPH_TO_KPH
     if self.frame % 10 == 0:
-      self.autoCruiseControl = self.params.get_int("AutoCruiseControl") * unit_factor
+      self.autoCruiseControl = self.params.get_int("AutoCruiseControl")  # mode index, independent of speed units
       self.soft_hold_on_cancel = self.params.get_bool("SoftHoldOnCancel")
       self.soft_hold_green_start = self.params.get_int("SoftHoldGreenStart") > 0
       self.autoGasTokSpeed = self.params.get_int("AutoGasTokSpeed") * unit_factor
@@ -302,8 +314,16 @@ class VCruiseCarrot:
       self._cruise_speed_unit_basic = self.params.get_int("CruiseSpeedUnitBasic")
       self._paddle_mode = self.params.get_int("PaddleMode")
       self._cruise_button_mode = self.params.get_int("CruiseButtonMode")
+      mode = self.params.get_int("CarrotCruiseMode")
+      if mode != self._carrot_cruise_mode and 3 in (mode, self._carrot_cruise_mode):
+        self.parallax_auto = ParallaxAuto()
+        self.carrot_cruise_active = False
+      self._carrot_cruise_mode = mode
       self._cancel_button_mode = self.params.get_int("CancelButtonMode")
       self._lfa_button_mode = self.params.get_int("LfaButtonMode")
+      if mode == 3 and self._lfa_button_mode != 2 and not self.parallax_auto.paused:
+        self.parallax_auto = ParallaxAuto()
+      self.parallax_curves = mode == 3 and self.params.get_int("TurnSpeedControlMode") in (1, 2)
       self.disengage_on_accelerator = self.params.get_bool("DisengageOnAccelerator")
       self.autoRoadSpeedLimitOffset = self.params.get_int("AutoRoadSpeedLimitOffset")
       self.autoNaviSpeedSafetyFactor = self.params.get_float("AutoNaviSpeedSafetyFactor") * 0.01
@@ -324,12 +344,17 @@ class VCruiseCarrot:
     carrot_man = get_carrot_man(sm)
     if carrot_man is not None:
       self.nRoadLimitSpeed = carrot_man.nRoadLimitSpeed
+      # Navigation app (1, 2 with SDI) or KISA (2) keeps the limit fresh. 3-6 are stock-navi events (decel, section, bump,
+      # limit) that leave carrot_serv's last value in place: tester route 505 (12-15) seg 2 held boot 30 under a bump
+      # event while the sign showed 50, seg 25 held an old 60 on a 30 road.
+      self._road_limit_live = carrot_man.activeCarrot in (1, 2) or carrot_man.externalRouteActive
       self.desiredSpeed = carrot_man.desiredSpeed
       self.carrot_cmd_index = carrot_man.carrotCmdIndex
       self.carrot_cmd = carrot_man.carrotCmd
       self.carrot_arg = carrot_man.carrotArg
     else:
       self.nRoadLimitSpeed = 0
+      self._road_limit_live = False
       self.desiredSpeed = 250
       self.carrot_cmd = ""
       self.carrot_arg = ""
@@ -352,6 +377,7 @@ class VCruiseCarrot:
     self.assistant_speed_valid = bool(getattr(sm, 'valid', {}).get('carControl', False) and sm.alive['carControl'] and
                                      0 <= time.monotonic() - getattr(sm, 'recv_time', {}).get('carControl', 0) < .35)
     self._update_carrot_man(sm)
+    self._speed_up_limit = self._live_road_limit(CS)  # 0 = carrot_serv's limit may be stale: no model speed-up raise
     if sm.alive['longitudinalPlan']:
       lp = sm['longitudinalPlan']
       self.xState = lp.xState
@@ -387,6 +413,13 @@ class VCruiseCarrot:
       self._cruise_ready = False
       self._paddle_decel_active = False
       self._soft_hold_active = 0
+    if self.lead_entry is not None:
+      now = time.monotonic()
+      allowed = (self.autoCruiseControl == 1 and not CC.enabled and not CC.longActive and CC.latActive
+                 and self.cruiseOnDist > 0. and not self._cruise_cancel_state and not self._cancel_timer
+                 and not self.autoCruiseControl_cancel_timer and not self._soft_hold_active and not self._paddle_decel_active
+                 and not self.carrot_cruise_active and entry_fresh(sm, 'carControl', now))
+      self._preview_accel = self.lead_entry.update(sm, CS, now, allowed)
     self._prepare_brake_gas(CS, CC)
     if CC.enabled:
       self._cruise_ready = False
@@ -440,7 +473,7 @@ class VCruiseCarrot:
     self.enabled_last = CC.enabled
     finish_start, finish_cpu_start = time.monotonic_ns(), time.thread_time_ns()
     try:
-      self.assistant_speed.finish(self.v_cruise_kph)
+      self.assistant_speed.finish(self.v_cruise_kph, gap_current=lambda: self.params.get_int('LongitudinalPersonality') + 1)
     except (OSError, ValueError, TypeError):
       pass
     cruise_end, cruise_cpu_end = time.monotonic_ns(), time.thread_time_ns()
@@ -570,11 +603,13 @@ class VCruiseCarrot:
           return button_kph, b.type, False
     return button_kph, button_type, self.long_pressed
 
-  @staticmethod
-  def _long_button_speed(speed, button):
-    step = 10
-    remainder = speed % step
-    return speed + step - remainder if button == ButtonType.accelCruise else speed - step + (-remainder % step)
+  def _long_button_speed(self, speed, button):
+    # The stored/control speed stays km/h; snap in the driver's selected unit.
+    factor = 1.0 if self.is_metric else CV.MPH_TO_KPH
+    selected = round(speed / factor, 6)
+    if button == ButtonType.accelCruise:
+      return (math.floor(selected / 10) + 1) * 10 * factor
+    return (math.ceil(selected / 10) - 1) * 10 * factor
 
   def _carrot_command(self, v_cruise_kph, button_type, long_pressed):
     if self.carrot_cmd_index_last != self.carrot_cmd_index:
@@ -622,7 +657,9 @@ class VCruiseCarrot:
                  self._soft_hold_active == 0 and minimum <= v_cruise_kph <= self._cruise_speed_max and
                  not (self.CP.pcmCruise and (self.speed_from_pcm == 1 or (self.speed_from_pcm == 3 and self.CP.brand == 'toyota'))) and
                  self.carrot_cmd_index_last == self.carrot_cmd_index)
-      voice_speed = self.assistant_speed.read(allowed=allowed, current=v_cruise_kph, minimum=minimum, maximum=self._cruise_speed_max)
+      voice_speed = self.assistant_speed.read(allowed=allowed, current=v_cruise_kph, minimum=minimum, maximum=self._cruise_speed_max,
+                                             gap_state=lambda: (self.params.get_int('LongitudinalPersonality') + 1,
+                                               cruise_gap_levels(self.params.get_int('CruiseGapLevels'), self.params.get_int('LongitudinalPersonalityMax'))))
       return voice_speed
     except (OSError, ValueError, TypeError):
       return None
@@ -642,6 +679,11 @@ class VCruiseCarrot:
       'cruise_assistant_ms': (assistant_end - bluetooth_end) / 1e6,
       'cruise_assistant_cpu_ms': (assistant_cpu_end - bluetooth_cpu_end) / 1e6,
     }
+    if voice_speed and 'gap_target' in voice_speed:
+      try:
+        self.params.put_int_nonblocking('LongitudinalPersonality', voice_speed['gap_target'] - 1)
+      except (OSError, ValueError, TypeError):
+        self.assistant_speed.publish('unverified', 'gap_write_failed')
     if voice_speed and voice_speed['action'] == 'speed_up':
       remote = 'accelCruise'  # Same RES/+ handling, without driver-attention input.
     button_kph, button_type, long_pressed = self._prepare_buttons(CS, v_cruise_kph, remote)
@@ -666,12 +708,14 @@ class VCruiseCarrot:
         self._add_log(f"Cruise Cancel state RESET {button_type}")
         self._cruise_cancel_state = False
 
+    # A speed adjustment must never engage cruise or depend on transient model availability.
+    keep_carrot = self.carrot_cruise_active and CC.enabled and self._carrot_cruise_mode in (1, 2)
     if not long_pressed:
       if button_type in (ButtonType.setCruise, ButtonType.resumeCruise):
         self._lat_enabled = True
         self._soft_hold_active = 0
         self._cruise_ready = False
-        self.carrot_cruise_active = False
+        self.carrot_cruise_active = keep_carrot
         # SET also keeps auto speed-up (following a faster lead up to the road limit) active.
         self._pause_auto_speed_up = False
         if button_type == ButtonType.setCruise:
@@ -688,7 +732,7 @@ class VCruiseCarrot:
         self._pause_auto_speed_up = False
         if self._soft_hold_active > 0:
           self._soft_hold_active = 0
-        elif self.carrot_cruise_active:
+        elif self.carrot_cruise_active and (not keep_carrot or self._cruise_ready or CS.cruiseState.standstill):
           self._v_cruise_kph_at_brake = 0
         elif self._cruise_ready or not CC.enabled or CS.cruiseState.standstill:
           if self._v_cruise_kph_at_brake > 0:
@@ -712,12 +756,11 @@ class VCruiseCarrot:
           else:
             v_cruise_kph = self._v_cruise_desired(CS, v_cruise_kph)
         self._cruise_speed_initialized = True
-        self.carrot_cruise_active = False
+        self.carrot_cruise_active = keep_carrot
 
       elif button_type == ButtonType.decelCruise:
         self._lat_enabled = True
         self._pause_auto_speed_up = True
-        #self.carrot_cruise_active = False
 
         if self._soft_hold_active > 0:
           self._cruise_control(-1, -1, "Cruise off,softhold mode (decelCruise)")
@@ -726,6 +769,8 @@ class VCruiseCarrot:
           pass
         elif not CC.enabled:
           v_cruise_kph = max(self.v_ego_kph_set, self._cruise_speed_min)
+        elif keep_carrot or self._carrot_cruise_mode == 3:
+          v_cruise_kph = button_kph
         elif self.v_ego_kph_set > v_cruise_kph + 2 and self._cruise_button_mode in [2, 3]:
           v_cruise_kph = max(self.v_ego_kph_set, self._cruise_speed_min)
         elif self._cruise_button_mode in [0, 1]:
@@ -746,7 +791,13 @@ class VCruiseCarrot:
         gap_levels = cruise_gap_levels(self.params.get_int("CruiseGapLevels"), longitudinalPersonalityMax)
         if not self.CP.openpilotLongitudinalControl:
           gap_levels = longitudinalPersonalityMax
-        if remote == 'gapAdjustCruise' or CS.pcmCruiseGap == 0 or gap_levels < longitudinalPersonalityMax:
+        # openpilot long cycles its own gap (owner 12-12). Since 11-27 (PR #589) CAN-FD op long reports the camera's
+        # stock SCC gap as pcmCruiseGap, but the camera changes it 64-90 ms AFTER the button release (Ioniq 5 PE,
+        # 11-08/09 rlogs, 15/15 presses) while this runs on the release frame: it read the old gap, so the press was
+        # lost and CameraGapSync then pulled the camera back. The camera follows our bars through CameraGapSync.
+        # Stock ACC still follows the car's gap.
+        if (self.CP.openpilotLongitudinalControl or remote == 'gapAdjustCruise' or CS.pcmCruiseGap == 0 or
+            gap_levels < longitudinalPersonalityMax):
           personality = next_gap_personality(self.params.get_int('LongitudinalPersonality'), gap_levels)
         else:
           personality = int(np.clip(CS.pcmCruiseGap - 1, 0, longitudinalPersonalityMax - 1))
@@ -757,7 +808,13 @@ class VCruiseCarrot:
           self._lat_enabled = not self._lat_enabled
           self._add_log("Lateral " + "enabled" if self._lat_enabled else "disabled")
         elif self._lfa_button_mode == 2:
-          self.carrot_cruise_active = True
+          # Let the driver deselect Parallax even while the model is unavailable.
+          if self._carrot_cruise_mode == 3:
+            self.parallax_auto.toggle_pause()
+          elif self._carrot_cruise_mode in (1, 2):
+            self.carrot_cruise_active = not self.carrot_cruise_active
+          else:
+            self.carrot_cruise_active = True
         else:
           if False: #CC.enabled and self._paddle_decel_active:  # 수정필요...
             self._paddle_decel_active = False
@@ -793,8 +850,7 @@ class VCruiseCarrot:
         self._add_log("Lateral " + "enabled" if self._lat_enabled else "disabled")
 
     if remote == 'carrotCruise':
-      # Same acceleration-limiting mode as LFA mode 2 / paddle mode 3.
-      # Repeated requests keep the mode on; RES/+ retains its existing exit path.
+      # The dedicated Bluetooth command always selects Carrot Cruise.
       self.carrot_cruise_active = True
     elif remote == 'paddleDecel':
       self._cruise_control(-2, -1, "Cruise off & Ready (Bluetooth paddle)")
@@ -810,6 +866,9 @@ class VCruiseCarrot:
       if not CC.enabled:
         self._cruise_control(1, -1, "Cruise on (paddle decel)")
 
+    if self._carrot_cruise_mode == 3:
+      # The legacy flag also selects fixed deceleration on some cars.
+      self.carrot_cruise_active = False
     updated_speed = self._update_cruise_state(CS, CC, v_cruise_kph)
     # Keep automatic engagement/disengagement checks, but let an explicit SET/RES
     # own the speed selected on this frame (e.g. simultaneous pedal release).
@@ -846,16 +905,28 @@ class VCruiseCarrot:
           break
     return v_cruise_kph
 
+  def _live_road_limit(self, CS):
+    # carrot_serv keeps its last limit (boot 30, or an old road's) when the stock navigation sends 0. Trust it only while
+    # a source is live: the car reports a limit this cycle (carrot_serv copies CS.speedLimit), or the navigation app / KISA.
+    if self.nRoadLimitSpeed <= 0:
+      return 0
+    if self._road_limit_live:
+      return self.nRoadLimitSpeed
+    # The stock CAN limit can change before the next carrotMan publication.
+    stock = getattr(CS, 'speedLimit', 0)
+    return min(stock, self.nRoadLimitSpeed) if stock > 0 else 0
+
   def _auto_speed_up(self, v_cruise_kph):
     #if self._pause_auto_speed_up:
     #  return v_cruise_kph
     if not self._pause_auto_speed_up and self.applyModelSpeed != 0.0:
       model_kph = self.model_v_kph * abs(self.applyModelSpeed)
-      apply_speed = min(model_kph, self.nRoadLimitSpeed * 1.1)
+      limit = self.nRoadLimitSpeed if self.applyModelSpeed < 0.0 else self._speed_up_limit
+      apply_speed = min(model_kph, limit * 1.1)
 
-      if self.applyModelSpeed < 0.0:
+      if self.applyModelSpeed < 0.0:  # model only lowers the cruise: unchanged
         v_cruise_kph = min(model_kph, apply_speed)
-      elif v_cruise_kph < apply_speed:
+      elif self._speed_up_limit and v_cruise_kph < apply_speed:  # raise only up to a live limit, never a stale one
         v_cruise_kph = apply_speed
 
     road_limit_kph = self.nRoadLimitSpeed * self.autoSpeedUptoRoadSpeedLimit
@@ -1032,6 +1103,8 @@ class VCruiseCarrot:
             self._cruise_control(1, -1, "Cruise on (fcw)")
           elif self.d_rel < self.cruiseOnDist:
             self._cruise_control(1, 0, "Cruise on (fcw dist)")
+          elif self._preview_accel is not None and not self._activate_cruise:
+            self._cruise_control(1, 0, "Cruise on (lead preview)")
           else:
             self._add_log(f"leadCar d={self.d_rel:.1f},v={self.v_rel:.1f},{CS.vEgo:.1f}, {safe_dist:.1f}")
             #self.events.append(EventName.stopStop)

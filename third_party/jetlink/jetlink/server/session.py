@@ -17,6 +17,8 @@ engine and the build in flight for the life of the process.
 """
 from __future__ import annotations
 
+import ctypes
+import gc
 import json
 import logging
 import os
@@ -29,6 +31,7 @@ from pathlib import Path
 import numpy as np
 
 from jetlink import protocol as P
+from jetlink import parallax_wire as px
 from jetlink import output_projection as projection
 from jetlink.server.backends.base import ArtifactInvalid
 from jetlink.server.cache import CacheEntry, EngineCache
@@ -59,6 +62,7 @@ class Loaded:
   engine: object
   queues: object
   host_inputs: dict
+  policy: px.HostPolicy | None = None
 
 
 @dataclass
@@ -122,6 +126,19 @@ class Request:
     EngineCache._validate_sha256(self.sha256)
     if self.nbytes < 0 or self.frame_skip <= 0:
       raise ValueError('invalid model size or frame skip')
+
+
+def _release_memory() -> None:
+  """Hand what a build or an engine left on the heap back to the system.
+
+  The Jetson's GPU allocates from the same 8 GB. After an in-process LS2 build
+  the next three loads all ran out of memory while this process held 4 GB.
+  """
+  gc.collect()
+  try:
+    ctypes.CDLL(None).malloc_trim(0)
+  except (AttributeError, OSError, TypeError):
+    pass  # glibc only
 
 
 class EngineHost:
@@ -388,6 +405,7 @@ class EngineHost:
   def _run(self, job: Job, req: Request, entry: CacheEntry, model_path: Path,
            spec: ModelSpec | None) -> None:
     engine = None
+    failure = None
     try:
       # One engine resident at a time: a build needs the memory, and two 1.7 GB
       # engines do not fit in 8 GB even for a moment.
@@ -418,7 +436,7 @@ class EngineHost:
       loaded = self._warm(engine, spec)
       engine = None   # owned by `loaded` from here
       with self.lock:
-        self.loaded = loaded
+        self.loaded, loaded = loaded, None  # a queued job can unload it before _run returns
         job.state, job.detail = 'ready', ''
       self.cache.remember_loaded(req.sha256, req.frame_skip)
       self._progress('load', 1.0, 'ready', force=True)
@@ -427,10 +445,16 @@ class EngineHost:
       log.exception("engine preparation failed")
       if engine is not None:
         engine.close()
-      with self.lock:
-        job.state, job.detail = 'failed', f'{type(e).__name__}: {e}'
-      self._progress('failed', 1.0, job.detail, force=True)
+        engine = None
+      failure = f'{type(e).__name__}: {e}'
     finally:
+      if failure is not None:
+        # Drop the exception traceback before collecting build and warm-up
+        # allocations. Keep the job busy until the next load can use the heap.
+        _release_memory()
+        with self.lock:
+          job.state, job.detail = 'failed', failure
+        self._progress('failed', 1.0, job.detail, force=True)
       session = self.session
       if session is not None:
         self._serve_pending(job, session)
@@ -458,6 +482,7 @@ class EngineHost:
       self._progress('parse', 0.0, 'reading model metadata', force=True)
       spec = self._derive_spec(model_path, req.frame_skip)
     self._build(model_path, entry.path, {'spec': spec.to_dict()})
+    _release_memory()
     # Offroad the clock can be behind every plan on disk, so the one just
     # written has to be protected from the sweep.
     self.cache.prune(protect=entry.path)
@@ -483,20 +508,26 @@ class EngineHost:
     if spec.stateful and hasattr(engine, 'configure_state_feedback'):
       engine.configure_state_feedback(spec.state_pairs)
     host_inputs = {n: engine.host_input(n) for n in engine.inputs}
-    # Only the reviewed N16 model AND full tensor contract default to the new
-    # staging paths. Explicit 0 retains the original diagnostic path.
+    # Only N16 uses direct map staging. The pinned Springbock graph can
+    # also use the self-tested byte-to-half image conversion.
     from jetlink.output_projection import eligible
     staging_default = '1' if eligible(spec) else '0'
+    image_default = '1' if spec.sha256 == px.MODEL_SHA else staging_default
     queues = make_queues(spec, host_inputs, getattr(engine, 'device_state', None),
                          direct_map=os.getenv('CARROT_TRT_DIRECT_MAP', staging_default) == '1'
                          and spec.stateful and 'nav_map' in spec.packed_shapes,
-                         native_image=os.getenv('CARROT_TRT_NATIVE_IMAGE', staging_default) == '1' and spec.stateful)
+                         native_image=os.getenv('CARROT_TRT_NATIVE_IMAGE', image_default) == '1' and spec.stateful)
     warped = np.zeros(spec.warped_shape, np.uint8)
     packed = np.zeros(spec.packed_nelem, np.float32)
     queues.step_into(warped, packed, host_inputs)
     log.info("%s", engine.warm())
     queues.reset()
-    return Loaded(spec.sha256, spec, engine, queues, host_inputs)
+    if px.V8 and spec.sha256 == px.MODEL_SHA:
+      from jetlink.noo_host import Policy
+      policy = Policy(spec, engine)
+    else:
+      policy = px.HostPolicy(spec) if spec.sha256 == px.MODEL_SHA else None
+    return Loaded(spec.sha256, spec, engine, queues, host_inputs, policy)
 
   def unload(self) -> None:
     """Release the engine on a client's say-so. The job thread uses _unload."""
@@ -506,8 +537,12 @@ class EngineHost:
     with self.lock:
       loaded, self.loaded = self.loaded, None
     if loaded is not None:
+      if px.V8 and loaded.policy is not None:
+        loaded.policy.close()
       loaded.engine.close()
       log.info("engine %s unloaded", loaded.sha256[:16])
+      loaded = None
+      _release_memory()
       self.emit('engine', self.snapshot())
 
   def close(self) -> None:
@@ -581,6 +616,9 @@ class Session:
     self.last_seq = seq
     self.request: Request | None = None
     self.frames = 0
+    self._parallax_negotiated = False
+    self._standard_on_noo = False
+    self._policy = None
     self._projection_negotiated = False
     self._projection_spec = None
     self._projection_spec_ok = False
@@ -679,9 +717,20 @@ class Session:
   def _greet(self, msg: Message) -> None:
     """Start the session over for whoever just said hello."""
     who = ''
+    offered_px = None
     offered_projection = None
     try:
       d = json.loads(bytes(msg.payload) or b'{}').get('client') or {}
+      if not isinstance(d, dict):
+        raise ValueError('Invalid client descriptor')
+      # A NOO installation also owns the stock engine and the unmodified
+      # Parallax policy. Select exactly one contract for this session.
+      if px.STANDARD_CAPABILITY in d and px.NOO_CAPABILITY not in d:
+        offered_px = px.STANDARD_CAPABILITY
+      elif px.V8 and px.NOO_CAPABILITY in d and px.STANDARD_CAPABILITY not in d:
+        offered_px = px.NOO_CAPABILITY
+      if offered_px is not None and d[offered_px] != px.SPEC_SHA:
+        offered_px = None
       offered_projection = d.get(projection.CAPABILITY)
       who = f"{d.get('name') or 'client'}/{d.get('nonce') or '?'}"
     except (ValueError, AttributeError):
@@ -690,6 +739,8 @@ class Session:
       log.info("session handed from %s to %s", self.client, who or 'an unnamed client')
     self.client = who
     self._reset(msg.seq)
+    self._parallax_negotiated = self.t.protocol_version == 2 and offered_px is not None
+    self._standard_on_noo = self._parallax_negotiated and px.V8 and offered_px == px.STANDARD_CAPABILITY
     self._projection_negotiated = (self.t.protocol_version == 2 and projection.matches(offered_projection))
     log.info("hello from %s (seq %d)", who or 'an unnamed client', msg.seq)
 
@@ -717,6 +768,8 @@ class Session:
       # What the comma logged before there were backends. Kept for one
       # release, and only where it is true.
       resp['trt_version'] = info['runtime_version']
+    if self._parallax_negotiated:
+      resp[px.STANDARD_CAPABILITY if self._standard_on_noo else px.CAPABILITY] = px.SPEC_SHA
     if self._projection_negotiated:
       resp[projection.CAPABILITY] = projection.descriptor()
     self._send_json(P.Msg.HELLO_RESP, msg.seq, resp)
@@ -784,12 +837,16 @@ class Session:
   def _infer(self, loaded: Loaded, msg: Message) -> None:
     t0 = time.perf_counter()
     spec = loaded.spec
+    policy = loaded.policy if spec.sha256 == px.MODEL_SHA else None
+    standard_on_noo = policy is not None and self._standard_on_noo
     from jetlink.packed_codec import decode, FLAG
     from jetlink.block_codec import decode as decode_block, FLAG as LZ4_FLAG
     try:
       if msg.payload.nbytes < P.INFER_REQ_SIZE:
         raise ValueError('Incomplete frame')
       frame_id, flags = P.unpack_infer_req(msg.payload)
+      if spec.sha256 == px.MODEL_SHA and (policy is None or not self._parallax_negotiated or self.t.protocol_version != 2):
+        raise ValueError('Parallax motion/reply contract unavailable')
       projected = bool(flags & projection.FLAG)
       if projected:
         if spec is not self._projection_spec:
@@ -802,25 +859,33 @@ class Session:
         raise ValueError('Compact frame unsupported for this contract')
       if flags & FLAG and 'nav_map' not in spec.packed_shapes:
         raise ValueError('Missing compact map contract')
+      packed_size = spec.packed_nbytes + px.MOTION * 4 if standard_on_noo else spec.wire_packed_nbytes
       if flags & LZ4_FLAG:
-        expected = spec.warped_nbytes + spec.packed_nbytes - (3 * 65536 if flags & FLAG else 0)
+        expected = spec.warped_nbytes + packed_size - (3 * 65536 if flags & FLAG else 0)
         frame = memoryview(decode_block(frame, expected))
       off = spec.warped_nbytes
       if len(frame) < off:
         raise ValueError('Incomplete image')
       direct_map = getattr(loaded.queues, 'direct_map', None) if flags & FLAG else None
-      if flags & FLAG:
+      if px.V8 and policy is not None and not standard_on_noo:
+        if flags & (FLAG | LZ4_FLAG):
+          raise ValueError('Unexpected NOO codec')
+        context = px.expand_noo(frame[off:], spec)
+      elif flags & FLAG:
         context = direct_map.validate_size(frame[off:]) if direct_map is not None else decode(frame[off:], spec)
       else:
-        if len(frame) != spec.warped_nbytes + spec.packed_nbytes:
+        if len(frame) != spec.warped_nbytes + packed_size:
           raise ValueError('Invalid frame size')
         context = frame[off:]
     except ValueError:
       self._send(P.Msg.INFER_RESP, msg.seq,
                  (P.pack_infer_resp(0, P.Status.BAD_SHAPE, 0, 0, 0),))
       return
-    if flags & P.Flag.RESET_QUEUES:
+    if flags & P.Flag.RESET_QUEUES or policy is not self._policy:
       loaded.queues.reset()
+      self._policy = policy
+      if policy is not None:
+        policy.reset()
     warped = np.frombuffer(frame, np.uint8, spec.warped_nbytes).reshape(spec.warped_shape)
 
     # Stage into the engine-owned input buffers. The optional compact path
@@ -832,7 +897,11 @@ class Session:
       loaded.queues.step_into(warped, packed, loaded.host_inputs)
     queue_us = int((time.perf_counter() - t0) * 1e6)
 
-    outputs = loaded.engine.run()
+    if px.V8 and policy is not None:
+      sample = np.frombuffer(context, np.float32, px.MOTION if standard_on_noo else px.WIRE, spec.packed_nbytes)
+      outputs, prepared = policy.run_stock(sample, loaded.host_inputs)
+    else:
+      outputs = loaded.engine.run()
     out = outputs['outputs'].reshape(-1)
 
     # asarray, not astype: a no-op when the engine already outputs float32.
@@ -840,7 +909,7 @@ class Session:
     # openpilot drops to the small model on a non-finite output either way, so
     # checking here saves the comma rescanning 18452 floats to find out.
     out32 = np.asarray(out, dtype=np.float32)
-    if projected and out32.size != spec.output_nelem:
+    if (projected or policy is not None) and out32.size != spec.output_nelem:
       loaded.queues.reset()
       raise ValueError('Full output size changed before projection')
     status = P.Status.OK if np.all(np.isfinite(out32)) else P.Status.NOT_FINITE
@@ -852,6 +921,21 @@ class Session:
     except FloatingPointError:
       status = P.Status.NOT_FINITE
 
+    if policy is not None:
+      if status == P.Status.OK:
+        if standard_on_noo:
+          # Same-frame side preparation can overlap stock TensorRT, but never
+          # execute NOO turn/curb inference or consume its route state.
+          out32 = policy.px.reply_prepared(out32, prepared)
+        elif px.V8:
+          study_row = out32
+          out32 = policy.reply(out32, sample, loaded.host_inputs, prepared=prepared)
+        else:
+          sample = np.frombuffer(context, np.float32, px.WIRE, spec.packed_nbytes)
+          out32 = policy.reply(out32, sample, loaded.host_inputs['traffic_convention'])
+      else:
+        policy.reset()
+        out32 = np.empty(0, np.float32)
     total_us = int((time.perf_counter() - t0) * 1e6)
     # Do not trim before full output validation and queues.feedback above.
     # Omitted features and next_state tensors remain checked on the host.
@@ -873,6 +957,16 @@ class Session:
       log.warning("slow frame %d: gpu %.1f queue %.1f total %.1f send %.1f ms", frame_id,
                   loaded.engine.last_gpu_us / 1e3, queue_us / 1e3, total_us / 1e3, send_us / 1e3)
     self.host.frame_stats.record(total_us, loaded.engine.last_gpu_us)
+    # The study cannot change the inference output or wait for the observer.
+    if px.V8 and policy is not None and not standard_on_noo:
+      try:
+        tap = getattr(policy, 'study', None)
+        self.telemetry.study = None
+        if (tap is not None and status == P.Status.OK and prepared[0] is not None and
+            loaded.host_inputs['traffic_convention'].reshape(-1).tolist() == [1., 0.]):
+          self.telemetry.study = tap.submit(study_row, sample, total_us, send_us)
+      except Exception:
+        pass
 
   def on_shutdown(self, msg: Message) -> None:
     from jetlink.server.power import request_poweroff

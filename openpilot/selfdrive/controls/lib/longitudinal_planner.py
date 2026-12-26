@@ -23,6 +23,7 @@ from openpilot.selfdrive.controls.lib.longitudinal_preview import (
   get_lead_preview_request,
   rate_limit_preview,
 )
+from openpilot.selfdrive.controls.lib.queue_follow import QueueFollow
 from openpilot.selfdrive.controls.lib.turn_accel import get_future_curvature, limit_accel_in_turns
 from openpilot.selfdrive.car.cruise import V_CRUISE_MAX, V_CRUISE_UNSET
 from openpilot.common.swaglog import cloudlog
@@ -30,6 +31,7 @@ from openpilot.common.params import Params
 from openpilot.common.stopping_params import get_stopping_speed
 from openpilot.selfdrive.carrot.carrot_man_input import get_carrot_man
 from openpilot.selfdrive.carrot.signal_stop_prepare import PrepareAccel
+from openpilot.selfdrive.carrot.signal_model_course import CourseSession
 from openpilot.selfdrive.controls.lib.cruise_coasting import CruiseCoastingPlan, coasting_percent, no_coasting_lead
 from openpilot.selfdrive.controls.lib.tesla_traffic_stop import STOP_BUFFER, create_tesla_traffic_stop
 
@@ -75,6 +77,7 @@ class LongitudinalPlanner:
     self.lead_preview = 0.0
     self.lead_preview_action_time = 0.0
     self.lead_preview_accel = 0.0
+    self.queue_follow = QueueFollow()
     self.lead_track_ids = [-1, -1]
     self.lead_track_frames = [0, 0]
 
@@ -90,6 +93,8 @@ class LongitudinalPlanner:
     self.v_cruise_kph = 0.0
 
     self.params = Params()
+    self._model_course_active = False
+    self._model_course = CourseSession.for_vehicle(CP, self.params, cloudlog.event)
     self.coasting = CruiseCoastingPlan()
     self.coasting_percent = 0
     self.coasting_param_time = 1.0
@@ -285,6 +290,23 @@ class LongitudinalPlanner:
     )
     self.mpc.set_accel_limits(accel_limits_turns[0], accel_limits_turns[1])
     self.mpc.set_cur_state(self.v_desired_filter.x, self.a_desired)
+    queue_enabled = (
+      carrot.leadAccelResponse == 5 and sm['selfdriveState'].personality == log.LongitudinalPersonality.aggressive
+      and self.mpc.mode == 'acc' and not reset_state and not force_slow_decel and not carrot.lane_change_active
+      and sm['carControl'].longActive and not self.fcw and not self.mpc.solution_status and not carrot.soft_hold_active
+      and not sm['radarState'].leadTwo.status and not sm['radarState'].leadCutInRisk.status
+      and len(sm['radarState'].leadsCutIn) == 0 and cutin_predecel_limit is None and accel_limits_turns[1] > 0.
+      and carrot.stop_dist >= 1000. and carrot.v_cruise > 0. and carrot.xState.name == 'lead'
+      and not carrot.carrot_stay_stop and carrot.user_stop_distance < 0
+      and not carrot.prepare_control_active and not (carrot.start_decision and carrot.start_decision.hold)
+      and carrot.signal_observation_color not in (1, 3) and not (self.tesla_traffic_decision and self.tesla_traffic_decision.active)
+      and sm.all_checks(service_list=['carControl', 'carState', 'radarState', 'modelV2', 'controlsState', 'selfdriveState'])
+      and abs(sm.logMonoTime['radarState'] - sm.logMonoTime['carState']) <= 150_000_000
+    )
+    rolling_relief = self.queue_follow.update(
+      sm['carState'], sm['radarState'].leadOne, sm.logMonoTime['radarState'] * 1e-9, carrot.stop_distance,
+      enabled=queue_enabled, stopping=self.output_should_stop,
+    )
     self.mpc.update(
       carrot, reset_state, sm['radarState'], v_cruise, x, v, a, j,
       personality=sm['selfdriveState'].personality,
@@ -292,6 +314,7 @@ class LongitudinalPlanner:
       jerk_factor=carrot.jerk_factor,
       a_change_cost_starting=carrot.aChangeCostStarting,
       lead_accel_response_enabled=lead_accel_response_enabled,
+      rolling_relief=rolling_relief,
       lead_gap_enabled=(
         not reset_state and not sm['carState'].gasPressed
         and not force_slow_decel and not carrot.lane_change_active
@@ -439,6 +462,17 @@ class LongitudinalPlanner:
     previous = cs.aEgo if self._signal_prepare_previous is None else self._signal_prepare_previous
     uncapped = self.output_a_target
     self.output_a_target = self._signal_prepare_accel.apply(self.output_a_target, previous, elapsed, active)
+    self._model_course_active = False
+    course = getattr(self, '_model_course', None)
+    if course is not None:
+      traffic = getattr(self, 'tesla_traffic_decision', None)
+      blocked = (active or reset_state or self.output_should_stop or self.fcw or self.mpc.mode != 'acc'
+                 or (traffic is not None and (traffic.active or traffic.warn or traffic.fault))
+                 or self.mpc.solution_status != 0 or self.mpc.source != 'cruise' or self.coasting_target > 0
+                 or not 0 < elapsed <= .16)
+      self.output_a_target = course.limit(sm, carrot, self.output_a_target, previous, now, blocked)
+      self._model_course_active = not active and self.output_a_target < uncapped
+      active = active or self._model_course_active
     self._signal_prepare_previous = self.output_a_target
     if active:
       # Coasting must not cancel the requested gentle deceleration downstream.
@@ -557,7 +591,7 @@ class LongitudinalPlanner:
     longitudinalPlan.signalDetectionSuspended = carrot.signal_detection_suspended
     longitudinalPlan.signalObservationColor = carrot.signal_observation_color
     longitudinalPlan.signalAssistAction = (1 if carrot.start_decision and carrot.start_decision.hold else
-                                          2 if carrot.prepare_control_active else
+                                          2 if carrot.prepare_control_active or self._model_course_active else
                                           3 if carrot.signal_green_active else 0)
     longitudinalPlan.cruiseTarget = self.v_cruise_kph
     longitudinalPlan.cruiseCoastingTarget = self.coasting_target

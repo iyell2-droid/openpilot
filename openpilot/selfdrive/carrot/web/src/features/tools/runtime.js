@@ -372,7 +372,7 @@ function getToolCommandPreview(action, payload = {}) {
     case "shell_cmd": return String(payload.cmd || "").trim() || "command";
     case "git_pull": return "git pull";
     case "git_sync": return "git sync";
-    case "git_reset": return `git reset --${payload.mode || "hard"} ${payload.target || "HEAD"}`.trim();
+    case "git_reset": return payload.mode === "local" ? "git reset --hard HEAD" : `git reset --${payload.mode || "hard"} ${payload.target || "HEAD"}`.trim();
     case "git_checkout": return `git checkout ${payload.branch || ""}`.trim();
     case "git_log": return "git log";
     case "git_branch_list": return "change branch";
@@ -385,6 +385,7 @@ function getToolCommandPreview(action, payload = {}) {
     case "rebuild_all": return "rebuild all";
     case "backup_settings": return "backup settings";
     case "reboot": return "reboot";
+    case "git_reset_repo_preview": return "git ls-remote --heads";
     case "git_reset_repo_fetch": return "reset repo (fetch)";
     case "git_reset_repo_checkout": return `reset repo (checkout ${payload.branch || "unknown"})`;
     case "reset_calib": return "reset calib";
@@ -1191,9 +1192,12 @@ function initToolsPage() {
 
   async function runGitResetMode(mode) {
     const safeMode = String(mode || "hard").trim().toLowerCase();
-    const title = `git reset --${safeMode}`;
-    const message = UI_STRINGS[LANG].git_reset_confirm || "Run git reset?";
-    if (!await appConfirm(`${message}\n\nHEAD`, { title })) return;
+    const local = safeMode === "local";
+    const title = local ? getUIText("git_local_restore", "Restore current files offline") : `git reset --${safeMode}`;
+    const message = local
+      ? getUIText("git_local_restore_confirm", "Discard staged and tracked file changes at the current commit without connecting to the server?")
+      : UI_STRINGS[LANG].git_reset_confirm || "Run git reset?";
+    if (!await appConfirm(`${message}\n\nHEAD`, { title, danger: local || safeMode === "hard" })) return;
     try {
       await runTool("git_reset", { mode: safeMode, target: "HEAD" });
     } catch (e) {
@@ -1208,6 +1212,7 @@ function initToolsPage() {
       message: getUIText("git_reset_head_prompt", "Select reset mode based on HEAD."),
       cancelLabel: UI_STRINGS[LANG].cancel || "Cancel",
       choices: [
+        { label: getUIText("git_local_restore", "Restore current files offline"), value: "local", danger: true },
         { label: "reset hard", value: "hard", danger: true },
         { label: "reset mixed", value: "mixed" },
         { label: "reset soft", value: "soft" },
@@ -1275,19 +1280,15 @@ function initToolsPage() {
       "git_reset_repo_confirm",
       "Warning: This will remove origin and re-add 'ajouatom/openpilot'.\nAll local changes will be lost. Proceed?"
     );
-    
-    if (!await appConfirm(msg, { title, danger: true })) return;
 
     try {
-      // Phase 1: fetch remote and get branch list
-      const fetchResult = await runTool("git_reset_repo_fetch");
-      const branches = fetchResult.branches || [];
+      const preview = await runTool("git_reset_repo_preview");
+      const branches = preview.branches || [];
       if (!branches.length) {
         toolsLogNotice(getUIText("git_reset_repo_no_branches", "No branches found"), { label: "git_reset_repo" });
         return;
       }
 
-      // Phase 2: let user pick a branch
       const selected = await openAppDialog({
         mode: "choice",
         title: getUIText("branch_select", "Select Branch"),
@@ -1297,7 +1298,11 @@ function initToolsPage() {
       });
       if (!selected) return;
 
-      // Phase 3: checkout selected branch
+      if (!await appConfirm(msg + "\n\n" + selected, { title, danger: true })) return;
+      const fetched = await runTool("git_reset_repo_fetch");
+      if (!fetched.branches?.includes(selected)) {
+        throw new Error(getUIText("git_reset_repo_missing", "Selected branch no longer available. Refresh the list."));
+      }
       await runTool("git_reset_repo_checkout", { branch: selected });
       toolsLogNotice(getUIText("git_reset_repo_done", "Reset to '{branch}' complete", { branch: selected }), { label: "git_reset_repo" });
       await refreshToolsMetaInfo();
@@ -1399,6 +1404,32 @@ function initToolsPage() {
     }
   });
 
+  bindOnce("btnSteeringSummary", async () => {
+    const title = getUIText("steering_summary", "Steering summary");
+    if (!await appConfirm(getUIText("steering_save", "Save counts and error totals to this browser? No upload."), { title })) return;
+    try {
+      const response = await fetch("/api/steering_summary", {
+        method: "POST", mode: "same-origin", cache: "no-store", redirect: "error",
+        headers: { "X-Carrot-Study": "download" },
+      });
+      if (!response.ok) {
+        const key = { 403: "steering_permission", 404: "steering_empty", 409: "steering_offroad" }[response.status];
+        return appAlert(getUIText(key || "steering_failed", "Summary unavailable"), { title });
+      }
+      const data = await response.json();
+      const file = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(file);
+      link.download = "carrot-steering.json";
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+    } catch {
+      appAlert(getUIText("steering_failed", "Summary unavailable"), { title });
+    }
+  });
+
   bindOnce("btnBackupSettings", async () => {
     try {
       const j = await runTool("backup_settings");
@@ -1481,7 +1512,7 @@ function initToolsPage() {
     if (!SETTINGS || !SETTINGS.items_by_group) {
       return { text: "", count: 0 };
     }
-    const allNames = getAllSettingNames(SETTINGS);
+    const allNames = getAllSettingNames(SETTINGS).filter((name) => name !== "CarrotResearchMode");
     const values = await bulkGet(allNames);
     const orderedValues = {};
     allNames.forEach((name) => {

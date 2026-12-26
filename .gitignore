@@ -113,6 +113,12 @@ Pipfile
 
 # Extracted internal policy runtime, reproduced from the verified source archive.
 openpilot/selfdrive/modeld/models/.cheddar-runtime/
+openpilot/selfdrive/modeld/models/.scarab-*/
+openpilot/selfdrive/modeld/models/.k-model-*/
+openpilot/selfdrive/modeld/models/k-model_tinygrad.stamp
+openpilot/selfdrive/modeld/models/k-model_tinygrad.pkl
+openpilot/selfdrive/modeld/models/scarab_tinygrad.stamp
+openpilot/selfdrive/modeld/models/scarab_tinygrad.pkl
 
 # Local Windows native CPU test builds
 *.pyd

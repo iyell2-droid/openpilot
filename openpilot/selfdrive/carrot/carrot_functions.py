@@ -192,6 +192,8 @@ class CarrotPlanner:
     self._traffic_stop_model_lead_matcher = TrafficStopModelLeadMatcher()
     self.trafficStopModelLeadOffset = 0.0
     self.last_event_time = 0.0
+    self.vehicle_navi_junction_assist = False
+    self.vehicle_navi_junction_accel_limited = False
 
   def _params_update(self):
     self.frame += 1
@@ -236,6 +238,10 @@ class CarrotPlanner:
       self.autoNaviSpeedDecelRate = float(self.params.get_int("AutoNaviSpeedDecelRate")) * 0.01
       self.aChangeCostStarting = self.params.get_float("AChangeCostStarting")
       self.trafficStopDistanceAdjust = self.params.get_float("TrafficStopDistanceAdjust") / 100.
+      try:
+        self.vehicle_navi_junction_assist = bool(self.params.get_bool("VehicleNaviJunctionAssist"))
+      except (KeyError, AssertionError, TypeError, ValueError):
+        self.vehicle_navi_junction_assist = False
     elif self.params_count >= 100:
 
       self.params_count = 0
@@ -243,7 +249,21 @@ class CarrotPlanner:
   def get_carrot_accel(self, v_ego):
     cruiseMaxVals = [self.cruiseMaxVals0, self.cruiseMaxVals1, self.cruiseMaxVals2, self.cruiseMaxVals3, self.cruiseMaxVals4, self.cruiseMaxVals5, self.cruiseMaxVals6]
     factor = self.myHighModeFactor if self.myDrivingMode == DrivingMode.High else self.mySafeFactor
-    return np.interp(v_ego, A_CRUISE_MAX_BP_CARROT, cruiseMaxVals) * factor
+    accel = np.interp(v_ego, A_CRUISE_MAX_BP_CARROT, cruiseMaxVals) * factor
+    if self.vehicle_navi_junction_accel_limited:
+      accel = min(accel, 0.8)
+    return accel
+
+  def _update_vehicle_navi_junction_assist(self, sm, carstate):
+    # CarrotServ owns external-navigation priority. Raw carState intentionally
+    # retains stock observations even while external navigation is connected.
+    junction = get_carrot_man(sm)
+    jtype = int(getattr(junction, "vehicleNaviJunctionType", 0))
+    jdist = float(getattr(junction, "vehicleNaviJunctionDistance", -1.0))
+    self.vehicle_navi_junction_accel_limited = bool(
+      self.vehicle_navi_junction_assist and jtype in (1, 2) and 0.0 <= jdist <= 300.0 and
+      carstate.vEgo > 10.0 and not carstate.gasPressed
+    )
 
   def _get_base_t_follow(self, personality, v_ego):
     if personality == log.LongitudinalPersonality.moreRelaxed:
@@ -421,7 +441,7 @@ class CarrotPlanner:
 
       self.activeCarrot = carrot_man.activeCarrot
       self.xDistToTurn = carrot_man.xDistToTurn
-      atc_active = self.activeCarrot > 1 and 0 < self.xDistToTurn < 100
+      atc_active = (self.activeCarrot > 1 or bool(getattr(carrot_man, "vehicleNaviAtcActive", False)) or int(getattr(carrot_man, "xTurnInfo", -1)) > 0) and 0 < self.xDistToTurn < 100
       self.atcType = carrot_man.atcType
 
       v_cruise_kph = min(v_cruise_kph, carrot_man.desiredSpeed)
@@ -515,6 +535,7 @@ class CarrotPlanner:
     v_ego = carstate.vEgo
     a_ego = carstate.aEgo
     v_ego_kph = v_ego * CV.MS_TO_KPH
+    self._update_vehicle_navi_junction_assist(sm, carstate)
     v_ego_cluster = carstate.vEgoCluster
     v_ego_cluster_kph = v_ego_cluster * CV.MS_TO_KPH
 

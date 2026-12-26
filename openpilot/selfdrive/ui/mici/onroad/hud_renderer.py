@@ -1,4 +1,5 @@
 import json
+import math
 import time
 import numpy as np
 import pyray as rl
@@ -8,6 +9,7 @@ from openpilot.common.constants import CV
 from openpilot.selfdrive.carrot.deceleration_source import (
   deceleration_source_presentation,
   external_navigation_connected,
+  format_vehicle_navi_junction,
   navigation_status_presentation,
 )
 # from openpilot.selfdrive.ui.mici.onroad.torque_bar import TorqueBar # 아이콘에 토크 적용: 토크바 미사용
@@ -16,6 +18,8 @@ from openpilot.selfdrive.ui.ui_state import ui_state, UIStatus
 from openpilot.system.hardware.usbgpu import usbgpu_badge_state
 from openpilot.system.ui.lib.application import gui_app, FontWeight
 from openpilot.system.ui.lib.multilang import tr
+from openpilot.selfdrive.car.parallax_auto import OFF
+from openpilot.selfdrive.carrot.cruise_display import carrot_cruise_color
 from openpilot.system.ui.lib.text_measure import measure_text_cached
 from openpilot.system.ui.lib.text_draw import draw_text_ui_style
 from openpilot.system.ui.widgets import Widget
@@ -116,6 +120,63 @@ FONT_SIZES = FontSizes()
 COLORS = Colors()
 
 
+# OBD side column (BLE OBD dongle picked on the Carrot Web Bluetooth page -> obdData). Pure helper, testable on a host.
+OBD_TIRE_STALE_NS = 30 * 10**9  # tiresMonoTime older than this shows "--"
+OBD_TIRE_LOW_PSI = 31.0  # below this the column shows that tire in red
+OBD_TIRE_NAMES = ("FL", "FR", "RL", "RR")
+OBD_SIDE_LABEL_SEC = 5.0  # what-is-this labels after entering the driving screen or tapping the column
+# Colours (owner 12-12, fixed): battery rows light green; power and the BMS limit turn orange while charging (regen).
+OBD_BATT_RGB, OBD_CHARGE_RGB = (200, 255, 215), (255, 160, 60)
+
+
+def obd_side_rows(tires, tires_mono_ns, now_ns, batt_temp, pack_voltage=math.nan, pack_power=math.nan,
+                  limit_out=math.nan, limit_in=math.nan):
+  """[(value, unit, label, kind, rgb)] top to bottom (owner 12-11: one number per item instead of the 2x2 tire grid).
+
+  rgb: the battery group's colour (OBD_CHARGE_RGB for power and limit while charging, else OBD_BATT_RGB), None for the
+  fixed tire colours.
+
+  Owner 12-12 order: battery group (pack voltage, power kW + driving / - regen, BMS limit, battery temperature; EV
+  only) then tire group (pressure, temperature; white, a low tire red). kind: "volt" | "power" | "limit" | "batt_temp"
+  | "psi" | "low" | "tire_temp".
+  - limit (one line, smaller font; owner 12-12): follows the power row's sign. Discharging -> available discharge
+    power ("277", green), regen (power row shows a minus) -> available charge power with the same minus ("-147",
+    orange like the regen power). Unit "max" and drawn translucent and smaller so it reads as a side value, not the
+    current power (owner 12-12, over a box or a usage bar).
+  - tire pressure: 4-tire average. An average hides one low tire (30 + 40 x 3 = 37.5), so when any read is below
+    OBD_TIRE_LOW_PSI the lowest tire's psi and position show instead (kind "low", red).
+  - tire temperature: 4-tire average.
+  - battery temperature: BMS battTempMax; the caller passes NaN unless an EV profile is publishing, so the row only
+    exists on EVs.
+  NaN tires are left out of the averages. A row without a value is left out (owner 12-12: no "--"), so no fresh read
+  gives no tire rows at all. tiresMonoTime and now_ns are both CLOCK_MONOTONIC.
+  """
+  fresh = len(tires) == 4 and tires_mono_ns > 0 and 0 <= now_ns - tires_mono_ns <= OBD_TIRE_STALE_NS
+  psi = [(t.pressurePsi, name) for t, name in zip(tires, OBD_TIRE_NAMES) if fresh and math.isfinite(t.pressurePsi)]
+  temp = [t.temperatureC for t in tires if fresh and math.isfinite(t.temperatureC)]
+  lowest = min(psi, default=None)
+  rows = []
+  if math.isfinite(pack_voltage) and pack_voltage > 0:
+    rows.append((f"{round(pack_voltage)}", "V", "pack voltage", "volt", OBD_BATT_RGB))
+  regen = math.isfinite(pack_power) and round(pack_power) < 0  # same test as the "-5" the power row shows
+  flow_rgb = OBD_CHARGE_RGB if regen else OBD_BATT_RGB
+  if math.isfinite(pack_power):
+    rows.append((f"{round(pack_power)}", "kW", "power", "power", flow_rgb))
+  limit = limit_in if regen else limit_out
+  if math.isfinite(limit) and limit > 0:
+    rows.append((f"{'-' if regen else ''}{round(limit)}", "max", "max charge" if regen else "max discharge", "limit",
+                 flow_rgb))
+  if math.isfinite(batt_temp):
+    rows.append((f"{round(batt_temp)}", "°C", "battery temperature", "batt_temp", OBD_BATT_RGB))
+  if lowest is not None and lowest[0] < OBD_TIRE_LOW_PSI:
+    rows.append((f"{lowest[0]:.1f}", lowest[1], "tire pressure", "low", None))  # position in the unit slot: "29.8RR"
+  elif psi:
+    rows.append((f"{sum(p for p, _ in psi) / len(psi):.1f}", "psi", "tire pressure", "psi", None))
+  if temp:
+    rows.append((f"{round(sum(temp) / len(temp))}", "°C", "tire temperature", "tire_temp", None))
+  return rows
+
+
 class TurnIntent(Widget):
   FADE_IN_ANGLE = 30  # degrees
 
@@ -192,6 +253,7 @@ class HudRenderer(Widget):
 
     self._can_draw_top_icons = True
     self._show_wheel_critical = False
+    self._side_labels_until = 0.0  # monotonic s until the side column names show (show_side_labels)
 
     self._font_bold: rl.Font = gui_app.font(FontWeight.BOLD)
     self._font_medium: rl.Font = gui_app.font(FontWeight.MEDIUM)
@@ -370,6 +432,64 @@ class HudRenderer(Widget):
       0,
       color,
     )
+
+  def show_side_labels(self) -> bool:
+    """Start the OBD_SIDE_LABEL_SEC labels. False when they are already up, so a tap then does its normal job."""
+    now = time.monotonic()
+    if now < self._side_labels_until:
+      return False
+    self._side_labels_until = now + OBD_SIDE_LABEL_SEC
+    return True
+
+  def draw_obd_tires_side(self, rect: rl.Rectangle) -> None:
+    """OBD rows (obd_side_rows: battery group light green, tire group white), one line each in the black 60 px column.
+
+    rect = the whole road view. Outside the HUD's scissor, so AugmentedRoadView calls it after end_scissor_mode. The
+    traffic light and confidence ball are drawn after it (top of the column while engaged; a ball sliding down on low
+    confidence covers the text). Owner 12-12: value 23 (the old grid's psi size, the smallest they read) with a tiny
+    unit on the same line, right-aligned, decimals kept. "40.3" + "psi" is ~72 px, wider than the column (reaches x
+    ~462). Display only. For OBD_SIDE_LABEL_SEC after show_side_labels() the English names show left of the rows.
+    """
+    if not (ui_state.started and ui_state.obd_ble_dongle):
+      return
+    sm = ui_state.sm
+    obd = sm['obdData']
+    ev = obd.profile == "ev" and sm.alive['obdData']
+    rows = obd_side_rows(obd.tires, obd.tiresMonoTime, time.monotonic_ns(), obd.battTempMax if ev else math.nan,
+                         obd.packVoltage if ev else math.nan, obd.packPower if ev else math.nan,
+                         obd.availDischargePower if ev else math.nan, obd.availChargePower if ev else math.nan)
+    if not rows:
+      return
+    red = rl.Color(255, 70, 70, 255)
+    tire_colors = {"psi": rl.WHITE, "low": red, "tire_temp": rl.WHITE}
+    # 30 px rows from y 72: the top row's digits start under the confidence ball's black ring (y ~59), six rows end at
+    # y ~235. The compact DM preview's rect is x 382-466 but its eyes/label end at x ~456: the widest rows ("40.3psi",
+    # "-120kW") start at x ~462, so they never touch them.
+    first, pitch = rect.y + 72, 30
+    font, right = self._font_display, rect.x + rect.width - 2
+    lefts = []
+    for i, (value, unit, _, kind, rgb) in enumerate(rows):
+      side = kind == "limit"  # the BMS limit: smaller and translucent, a side value under the power row
+      size = 16 if side else 23
+      color = rl.Color(*rgb, 140 if side else 255) if rgb is not None else tire_colors[kind]
+      value_size, unit_size = measure_text_cached(font, value, size), measure_text_cached(font, unit, 8)
+      top = first + pitch * i - value_size.y / 2
+      baseline = top + value_size.y * 0.88  # KaiGenGothicKR ascent / (ascent + descent): units sit on the digits' baseline
+      value_right = right - unit_size.x - 1
+      lefts.append(value_right - value_size.x)
+      draw_text_ui_style(value, value_right, top, size, color, font=font, border_width=1.0, shadow_offset=2.0,
+                         align="right_top", y_offset=0.0)
+      draw_text_ui_style(unit, right, baseline - unit_size.y * 0.88, 8,
+                         red if kind == "low" else rl.Color(170, 170, 170, 140 if side else 235), font=font, border_width=0.0,
+                         shadow_offset=1.0, align="right_top", y_offset=0.0)
+    if time.monotonic() < self._side_labels_until:
+      label_right = min(lefts) - 8
+      label_w = max(measure_text_cached(font, label, 23).x for _, _, label, _, _ in rows)
+      rl.draw_rectangle_rounded(rl.Rectangle(label_right - label_w - 8, first - 17, label_w + 14, pitch * (len(rows) - 1) + 34),
+                                0.15, 8, rl.Color(0, 0, 0, 170))
+      for i, (_, _, label, kind, rgb) in enumerate(rows):
+        draw_text_ui_style(label, label_right, first + pitch * i, 23, rl.Color(*rgb, 255) if rgb is not None else tire_colors[kind],
+                           font=font, border_width=1.0, shadow_offset=2.0, align="right_center", y_offset=0.0)
 
   def _update_cruise_speed_animation(self, cruise_text: str) -> None:
     if self._cruise_speed_text_last == cruise_text:
@@ -796,8 +916,8 @@ class HudRenderer(Widget):
       mode_color = rl.Color(0, 255, 0, 230)
 
     if mode_text:
-      mode_font = 25
-      mode_size = measure_text_cached(self._font_semi_bold, mode_text, mode_font)
+      mode_font = 21 if len(mode_text) > 4 else 25
+      mode_size = measure_text_cached(self._font_display, mode_text, mode_font)
 
       mode_x = panel_x + 5
       mode_y = int(panel_y + panel_h * 0.05 - mode_size.y * 0.5 - 15)
@@ -825,6 +945,11 @@ class HudRenderer(Widget):
       set_x = int(panel_x + panel_w * 0.76 - set_size.x * 0.5)
       set_y = int(panel_y + panel_h * 0.33 - set_size.y * 0.5)
       draw_text_ui_style(set_text, set_x, set_y, set_font, set_color, font=self._font_display, border_width=1.0, shadow_offset=3.0, align="left_top", y_offset=0.0)
+      # Curve-family values (vNAVI curve/ramp, vision vturn) always occupy the right-hand curve slot so the number does
+      # not hop between the override slot and the preview slot as the deciding source changes.
+      ov_is_curve = ov.active and ov.label in ("curve", "ramp", "vturn")
+      set_text = set_label_text = ""
+      set_color = rl.Color(0, 255, 0, 230)
       if ov.active:
         set_speed = ov.speed_kph
         if not ui_state.is_metric:
@@ -848,6 +973,7 @@ class HudRenderer(Widget):
           set_color = rl.Color(255, 165, 0, 230)
           set_label_text = "vturn"
 
+      if ov.active and not ov_is_curve:
         set_font = 40
         set_size = measure_text_cached(self._font_display, set_text, set_font)
         set_x = int(panel_x + panel_w * 0.90 - set_size.x * 0.5 + 50)
@@ -858,6 +984,47 @@ class HudRenderer(Widget):
         set_x = int(panel_x + panel_w * 0.90 - set_size.x * 0.5 + 50)
         set_y = int(panel_y + panel_h * 0.10 - set_size.y * 0.5 - 20)
         draw_text_ui_style(set_label_text, set_x, set_y, set_font, set_color, font=self._font_display, border_width=1.0, shadow_offset=3.0, align="left_top", y_offset=0.0)
+
+      try:
+        cm = ui_state.sm["carrotMan"]
+        curve_speed = float(getattr(cm, "vehicleNaviCurveCurrentSpeed", 0.0))
+        curve_is_ramp = bool(getattr(cm, "vehicleNaviCurveIsRamp", False))
+        junction_badge = format_vehicle_navi_junction(
+          int(getattr(cm, "vehicleNaviJunctionType", 0) or 0),
+          int(getattr(cm, "vehicleNaviJunctionSide", 0) or 0),
+          float(getattr(cm, "vehicleNaviJunctionDistance", 0) or 0),
+        )
+      except Exception:
+        curve_speed = 0.0
+        curve_is_ramp = False
+        junction_badge = ""
+
+      navi_lavender = rl.Color(199, 125, 255, 230)
+      curve_slot = None
+      if ov_is_curve:
+        curve_slot = (set_text, set_label_text, set_color)
+      elif 0.0 < curve_speed < 250.0:
+        disp_curve = curve_speed if ui_state.is_metric else curve_speed * KM_TO_MILE
+        curve_slot = (str(int(round(disp_curve))), "ramp" if curve_is_ramp else "curve", navi_lavender)
+      if curve_slot is not None:
+        curve_text, curve_label, curve_color = curve_slot
+        c_font = 34
+        c_size = measure_text_cached(self._font_display, curve_text, c_font)
+        cx = int(panel_x + panel_w * 0.90 - c_size.x * 0.5 + 125)
+        cy = int(panel_y + panel_h * 0.25 - c_size.y * 0.5)
+        draw_text_ui_style(curve_text, cx, cy, c_font, curve_color, font=self._font_display, border_width=1.0, shadow_offset=3.0, align="left_top", y_offset=0.0)
+        cl_font = 24
+        cl_size = measure_text_cached(self._font_display, curve_label, cl_font)
+        clx = int(panel_x + panel_w * 0.90 - cl_size.x * 0.5 + 125)
+        cly = int(panel_y + panel_h * 0.10 - cl_size.y * 0.5 - 20)
+        draw_text_ui_style(curve_label, clx, cly, cl_font, curve_color, font=self._font_display, border_width=1.0, shadow_offset=3.0, align="left_top", y_offset=0.0)
+
+      if junction_badge:
+        j_font = 22
+        j_size = measure_text_cached(self._font_display, junction_badge, j_font)
+        jx = int(panel_x + panel_w * 0.90 - j_size.x * 0.5 + 50)
+        jy = int(panel_y - 38)
+        draw_text_ui_style(junction_badge, jx, jy, j_font, navi_lavender, font=self._font_display, border_width=1.0, shadow_offset=3.0, align="left_top", y_offset=0.0)
 
     # ----- cruise gap (small circle + number, bottom-mid-right) -----
     gap = self._get_cruise_gap()
@@ -944,13 +1111,18 @@ class HudRenderer(Widget):
     """
 
   def _get_driving_mode_text_and_color(self) -> tuple[str, rl.Color]:
-    carState = ui_state.sm["carState"]
+    sm = ui_state.sm
+    carState = sm["carState"]
     if carState.brakeHoldActive:
       return tr("brake hold"), rl.Color(255, 0, 0, 230)
     elif carState.softHoldActive:
       return tr("soft hold"), rl.Color(255, 165, 0, 230)
-    elif carState.carrotCruise:
-      return tr("carrot"), rl.Color(0, 255, 0, 230)
+    section = getattr(carState, 'parallaxAutoState', 0)
+    if section == OFF or not (sm.valid['carState'] and sm.alive['carState']):
+      return "", rl.BLANK
+    color = carrot_cruise_color(sm)
+    if color is not None:
+      return "Carrot", rl.Color(*color)
 
     try:
       mode_val = int(ui_state.sm["longitudinalPlan"].myDrivingMode)

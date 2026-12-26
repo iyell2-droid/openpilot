@@ -318,3 +318,72 @@ def test_future_full_2066_model_keeps_the_original_parser_contract():
   for name in actual:
     assert actual[name].shape == expected[name].shape
     assert actual[name].tobytes() == expected[name].tobytes(), name
+
+
+@pytest.mark.parametrize('compressed', [False, True])
+def test_parallax_motion_and_compact_response(monkeypatch, compressed):
+  from pathlib import Path
+  from jetlink import parallax_wire as px
+  from jetlink.spec import ModelSpec
+
+  path = Path(__file__).resolve().parents[2] / 'openpilot/selfdrive/modeld/model_catalog/parallax.json'
+  spec = ModelSpec.from_dict(json.loads(path.read_text()))
+  monkeypatch.setitem(globals(), 'SPEC', spec)
+  client, session, loaded, outputs = pair()
+  assert client._parallax_negotiated and not client.output_projection_available
+  loaded.policy = px.HostPolicy(spec)
+  image = np.zeros(spec.warped_shape, np.uint8)
+  packed = np.zeros(spec.wire_packed_nelem, np.float32)
+  client._lz4 = compressed and client._lz4
+  outputs['outputs'][0, :px.PREFIX] = .125
+  packed[8:10] = [0., 1.]
+  for i in range(32):
+    packed[-px.MOTION:] = px.motion(2, 13., .001, False, True, i, 20_000_000_000 + i * 50_000_000)
+    strips = np.random.default_rng(i).integers(0, 256, (2, 80, 80), dtype=np.uint8)
+    px.add_sensors(packed[-px.MOTION:], strips, None)
+    result = client.infer(image, packed, i, reset=(i in (0, 31)), want_state=True)
+    np.testing.assert_array_equal(loaded.policy.runner.context.strips[i], strips)
+    assert result.shape == (2214,) and (result[:px.PREFIX] == .125).all()
+    assert client.last_state == {'temperature': 42}
+    assert (client.last_request_bytes < spec.infer_req_nbytes) == client._lz4
+    assert loaded.policy.runner.context.rhd
+    assert result[px.PREFIX] == (2 if i == 30 else 0)
+    if i == 30:
+      assert np.all(np.diff(result[px.ACTION_END:px.ACTION_END + 5]) > 0)
+    else:
+      assert not result[px.ACTION_END:].any()
+  session._parallax_negotiated = False
+  with pytest.raises(LinkError, match='BAD_SHAPE'):
+    client.infer(image, packed, 32)
+  client, _, _, _ = pair()
+  client._parallax_negotiated = False
+  with pytest.raises(LinkError, match='Parallax'):
+    client.infer(image, packed, 33)
+
+
+@pytest.mark.parametrize('old_capability', ['carrot_parallax_v3102', 'carrot_parallax_v3104', 'carrot_parallax_v402', 'carrot_parallax_v404',
+                                                 'carrot_parallax_v407', 'carrot_springbock_noo_v8_px407_3',
+                                                 'carrot_parallax_v407_grid8', 'carrot_springbock_noo_v8_px407_grid8',
+                                                 'carrot_parallax_v410_bsd', 'carrot_springbock_noo_v8_px410_bsd',
+                                                 'carrot_parallax_v411_bsd', 'carrot_springbock_noo_v8_px411_bsd',
+                                                 'carrot_parallax_v412_bsd', 'carrot_springbock_noo_v8_px412_bsd',
+                                                 'carrot_parallax_v413_horn', 'carrot_springbock_noo_v8_px413_horn',
+                                                 'carrot_parallax_v420_bsd', 'carrot_springbock_noo_v8_px420_bsd',
+                                                 'carrot_parallax_v421_bsd', 'carrot_springbock_noo_v8_px421_bsd',
+                                                 'carrot_parallax_v422_bsd', 'carrot_springbock_noo_v8_px422_bsd',
+                                                 'carrot_parallax_v425_bsd', 'carrot_springbock_noo_v8_px425_bsd',
+                                                 'carrot_parallax_v426_bsd', 'carrot_springbock_noo_v8_px426_bsd',
+                                                 'carrot_parallax_v427_bsd', 'carrot_springbock_noo_v8_px427_bsd',
+                                                 'carrot_parallax_v428_bsd', 'carrot_springbock_noo_v8_px428_bsd',
+                                                 'carrot_parallax_v429_bsd', 'carrot_springbock_noo_v8_px429_bsd',
+                                                 'carrot_parallax_v4210_bsd', 'carrot_springbock_noo_v8_px4210_bsd',
+                                                 'carrot_parallax_v4211_bsd', 'carrot_springbock_noo_v8_px4211_bsd',
+                                                 'carrot_parallax_v4212_bsd', 'carrot_springbock_noo_v8_px4212_bsd',
+                                                 'carrot_parallax_v4213_bsd', 'carrot_springbock_noo_v8_px4213_bsd'])
+def test_mismatched_parallax_peer_cannot_negotiate_v4214(old_capability):
+  from jetlink import parallax_wire as px
+
+  _, session, _, _ = pair()
+  legacy = json.dumps({'client': {old_capability: px.SPEC_SHA}}).encode()
+  session._greet(Message(P.Msg.HELLO_REQ, 1, 0, memoryview(legacy)))
+  assert not session._parallax_negotiated

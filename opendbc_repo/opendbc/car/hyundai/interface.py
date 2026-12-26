@@ -61,8 +61,8 @@ class CarInterface(CarInterfaceBase):
     if ret.flags & HyundaiFlags.CANFD:
       # Shared configuration for CAN-FD cars
       ret.alphaLongitudinalAvailable = True #candidate not in (CANFD_UNSUPPORTED_LONGITUDINAL_CAR | CANFD_RADAR_SCC_CAR)
-      #ret.enableBsm = 0x1e5 in fingerprint[CAN.ECAN]
-      ret.enableBsm = 0x1ba in fingerprint[CAN.ECAN] # BLINDSPOTS_REAR_CORNERS 0x1ba(442)
+      ret.enableBsm = any(fingerprint[bus].get(addr) == size
+                          for bus in (CAN.ECAN, CAN.CAM) for addr, size in ((0x1BA, 24), (0x1E5, 16)))
 
       if 0x105 in fingerprint[CAN.ECAN]:
         ret.flags |= HyundaiFlags.HYBRID.value
@@ -148,20 +148,21 @@ class CarInterface(CarInterfaceBase):
       if CAN.ECAN >= 4:
         cfgs.insert(0, get_safety_config(structs.CarParams.SafetyModel.noOutput))
       ret.safetyConfigs = cfgs
-      from opendbc.car.hyundai.spas import compatible, kick_compatible
+      from opendbc.car.hyundai.spas import kick_compatible
+      from opendbc.car.hyundai.stalks import stalk_address, ALT_STALK
       # Select by the observed protocol and harness, never the model name.
       # Runtime CRC/counter/driver checks still precede each new Kick request.
       kick = kick_compatible(fingerprint, CAN.ECAN, ret.flags & HyundaiFlags.CAMERA_SCC) and params.get_bool("CanfdBlinkerKick")
       if ret.flags & HyundaiFlags.CAMERA_SCC and fingerprint[CAN.CAM].get(0x1EA) == 32:
         ret.extFlags |= HyundaiExtFlags.CANFD_INDICATOR_HOLD.value
+      # Retired selection blocks external fallback until a supported Kick is explicitly selected.
       if not docs and kick and params.get_bool("CanfdBlinkerControl"):
         params.put_bool("CanfdBlinkerControl", False)
-      if params.get_bool("CanfdBlinkerControl") and compatible(fingerprint, CAN.ECAN) and not ret.flags & HyundaiFlags.ENABLE_BLINKERS:
-        ret.flags |= HyundaiFlags.CANFD_SPAS_BLINKERS.value
-        ret.safetyConfigs[-1].safetyParam |= HyundaiSafetyFlags.CANFD_SPAS_BLINKERS.value
       if kick:
         # panda admits the Kick ids only with this flag; read at fingerprint time, so it applies from the next onroad start
         ret.safetyConfigs[-1].safetyParam |= HyundaiSafetyFlags.CANFD_BLINKER_KICK.value
+        if stalk_address(fingerprint, CAN.ECAN) == ALT_STALK:
+          ret.extFlags |= HyundaiExtFlags.CANFD_ALT_BLINKER_STALKS.value
 
 
       if ret.flags & HyundaiFlags.CANFD_HDA2:

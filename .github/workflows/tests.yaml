@@ -34,6 +34,7 @@ jobs:
           python -m pytest -q -c /dev/null --confcutdir=openpilot/system/tests
           openpilot/system/tests/test_comma_connect.py
           openpilot/system/tests/test_c3_modem.py
+          openpilot/system/tests/test_hardwared_network_metered.py
           openpilot/system/tests/test_setup_download.py
           openpilot/system/tests/test_agnos_download_cache.py
           openpilot/common/tests/test_repo_update.py
@@ -106,7 +107,7 @@ jobs:
           bash -n launch_chffrplus.sh
           python -m pytest -c /dev/null --rootdir=. --confcutdir=openpilot/common/tests openpilot/common/tests/test_repo_update.py
           python -m pytest -c /dev/null --rootdir=. --confcutdir=openpilot/selfdrive/carrot/server/tests openpilot/selfdrive/carrot/server/tests/test_auto_update.py openpilot/selfdrive/carrot/server/tests/test_git_config.py
-          python -m pytest -c /dev/null --rootdir=. --confcutdir=openpilot/system/tests openpilot/system/tests/test_launch_order.py openpilot/system/tests/test_runtime_helper_imports.py
+          python -m pytest -c /dev/null --rootdir=. --confcutdir=openpilot/system/tests openpilot/system/tests/test_launch_order.py openpilot/system/tests/test_runtime_helper_imports.py openpilot/system/tests/test_runtime_python_install.py
           python -m pytest -c /dev/null --rootdir=. --confcutdir=openpilot/system/updated/tests openpilot/system/updated/tests/test_process.py
 
   build_release:
@@ -116,6 +117,11 @@ jobs:
       - uses: actions/checkout@v7
         with:
           submodules: true
+      # uv 0.14 rejects the capnpc-c++ entry point in the locked capnproto wheel.
+      - name: Install the compatible release builder
+        run: |
+          python3 -m pip install --target "$RUNNER_TEMP/build-tools" uv==0.13.17
+          echo "$RUNNER_TEMP/build-tools/bin" >> "$GITHUB_PATH"
       - run: ./tools/op.sh setup
       - name: Build openpilot
         run: scons
@@ -164,7 +170,20 @@ jobs:
           python -m pytest -o addopts='' -q
           openpilot/common/tests/test_params.py::TestParams::test_temporary_navigation_destination_lifecycle
           openpilot/selfdrive/navigation/tests/test_route_engine.py
+          openpilot/selfdrive/navigation/tests/test_mapbox_tiles.py
+          openpilot/selfdrive/navigation/tests/test_vehicle_navi_route.py
+          openpilot/selfdrive/carrot/tests/test_waze_mapbox_navigation.py
+          openpilot/selfdrive/carrot/tests/test_carrot_serv_native_params.py
+          openpilot/selfdrive/carrot/tests/test_app_time.py
+          openpilot/selfdrive/ui/tests/test_discord_pairing.py
+          openpilot/selfdrive/carrot/tests/test_external_navigation_priority.py
+          openpilot/selfdrive/carrot/tests/test_route_turn_preview.py
+          openpilot/selfdrive/carrot/tests/test_route_geometry.py
+          openpilot/selfdrive/carrot/tests/test_carrot_navi_route_bridge.py
           openpilot/selfdrive/carrot/server/tests/test_navigation_map.py
+          openpilot/selfdrive/carrot/server/tests/test_web_settings_navigation.py
+          openpilot/selfdrive/carrot/server/tests/test_dashcam_downloads.py
+          openpilot/selfdrive/carrot/tests/test_cluster_nav_map.py
           openpilot/selfdrive/navd/tests/test_instruction_serialization.py
       - name: Check passive camera SOF diagnostics
         run: openpilot/system/camerad/test/test_camera_event_timing
@@ -174,8 +193,23 @@ jobs:
           opendbc_repo/opendbc/car/hyundai/tests/test_navi_speedcam.py
           opendbc_repo/opendbc/car/hyundai/tests/test_section_average.py
           opendbc_repo/opendbc/car/hyundai/tests/test_speed_camera.py
+          opendbc_repo/opendbc/car/hyundai/tests/test_canfd_basic_signals.py
+          opendbc_repo/opendbc/car/hyundai/tests/test_rear_gap.py
+          openpilot/selfdrive/carrot/tests/test_vehicle_navi_curve_junction.py
+          openpilot/selfdrive/carrot/tests/test_vehicle_navi_adasis_turn.py
+          openpilot/selfdrive/carrot/tests/test_vehicle_speed_camera_control.py
+          openpilot/selfdrive/carrot/tests/test_cluster_live.py
+          openpilot/selfdrive/ui/tests/test_carrot_hud_renderer.py
+          openpilot/selfdrive/ui/tests/test_parallax_blinker.py
           opendbc_repo/opendbc/car/hyundai/tests/test_ev4_navi.py
+          opendbc_repo/opendbc/car/hyundai/tests/test_ev4_rx_dbc.py
+          opendbc_repo/opendbc/car/hyundai/tests/test_navi_lane_fields.py
+          opendbc_repo/opendbc/car/hyundai/tests/test_common_navi_tbt.py
+          opendbc_repo/opendbc/car/hyundai/tests/test_canfd_tbt_variant.py
+          opendbc_repo/opendbc/car/hyundai/tests/test_navi_stub.py
           opendbc_repo/opendbc/car/hyundai/tests/test_navi_profile_4b8.py
+          opendbc_repo/opendbc/car/hyundai/tests/test_genesis_gv80_pe.py
+          opendbc_repo/opendbc/car/hyundai/tests/test_vehicle_gps.py
           opendbc_repo/opendbc/car/hyundai/tests/test_blink_hold.py
           opendbc_repo/opendbc/car/hyundai/tests/test_blinker_stalks.py
           opendbc_repo/opendbc/car/hyundai/tests/test_ccnc_cluster.py
@@ -187,6 +221,7 @@ jobs:
           openpilot/selfdrive/car/tests/test_camera_scc_steering_intent.py
           opendbc_repo/opendbc/car/toyota/tests/test_ars510_carrot.py
           opendbc_repo/opendbc/car/toyota/tests/test_ars510_display.py
+          opendbc_repo/opendbc/car/toyota/tests/test_ars510_decoder_fixes.py
           openpilot/selfdrive/car/tests/test_toyota_pcm_mode0.py
           openpilot/selfdrive/carrot/tests/test_radar_forced_scc_gate.py
           openpilot/selfdrive/carrot/tests/test_radar_display_flip.py
@@ -206,6 +241,7 @@ jobs:
           openpilot/selfdrive/ui/tests/test_render_diagnostics.py
           openpilot/selfdrive/ui/tests/test_text_draw_offsets.py
           openpilot/selfdrive/ui/tests/test_ui_render_costs.py
+          openpilot/system/ui/lib/tests/test_raw_video.py
           openpilot/common/tests/test_display_scheduling.py
           openpilot/system/tests/test_camera_cpu_placement.py
           openpilot/selfdrive/ui/tests/test_carrot_ui_sched.py
@@ -266,4 +302,4 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: '24'
-      - run: node --test openpilot/selfdrive/carrot/web/tests/bluetooth_mapping.test.mjs openpilot/selfdrive/carrot/web/tests/egpu_model.test.mjs openpilot/selfdrive/carrot/web/tests/viewport_keyboard.test.mjs openpilot/selfdrive/carrot/web/tests/settings_parent_navigation.test.mjs
+      - run: node --test openpilot/selfdrive/carrot/web/tests/bluetooth_mapping.test.mjs openpilot/selfdrive/carrot/web/tests/egpu_model.test.mjs openpilot/selfdrive/carrot/web/tests/viewport_keyboard.test.mjs openpilot/selfdrive/carrot/web/tests/settings_parent_navigation.test.mjs openpilot/selfdrive/carrot/web/tests/settings_units.test.mjs
