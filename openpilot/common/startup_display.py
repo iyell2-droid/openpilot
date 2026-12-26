@@ -10,7 +10,9 @@ def migrate_display_modes(params, marker: Path) -> None:
   # Keep this outside Params and the checkout. Restoring a profile or running an
   # older branch that removes unknown Params must not re-arm the upgrade.
   marker.parent.mkdir(parents=True, exist_ok=True)
-  for key in ("CarrotWebMode", "CarrotUiRenderer"):
+  # carrot-navmap: only the web mode is switched. The nav map, HUD card/gauge panels and
+  # lane images are drawn by the legacy onroad UI, so the onroad renderer is left alone.
+  for key in ("CarrotWebMode",):
     # Rewriting an existing 1 would clear the renderer's failure history.
     if params.get(key) != 1:
       params.put_int(key, 1)

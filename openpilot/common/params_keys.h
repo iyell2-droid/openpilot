@@ -197,7 +197,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"TimezoneSource", {PERSISTENT, STRING, ""}},              // 타임존 출처 우선순위 추적 ("app" > "wifi" > "gps")
     {"CarrotTireTrajectory", {PERSISTENT, INT, "0"}},
     {"ShowCustomBrightness", {PERSISTENT, INT, "100"}},
-    {"CarrotUiRenderer", {PERSISTENT, INT, "1"}},
+    {"CarrotUiRenderer", {PERSISTENT, INT, "0"}},  // carrot-navmap: map/HUD panels live in the legacy UI
     {"CarrotWebMode", {PERSISTENT, INT, "1"}},
     {"ShowModelView", {PERSISTENT, INT, "0"}},
     {"ShowCameraWithCluster", {PERSISTENT, INT, "0"}},
